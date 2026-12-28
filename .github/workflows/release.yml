@@ -22,7 +22,7 @@ jobs:
     # Apple Silicon only, the same runner as ci.yml.
     runs-on: macos-15
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       # The tag, Cargo.toml and Info.plist must agree before anything is
       # built. A manual run takes Cargo.toml's version as the tag's.
@@ -47,7 +47,7 @@ jobs:
           esac
           echo "signed=${{ secrets.MACOS_CERT_P12 != '' }}" >> "$GITHUB_OUTPUT"
 
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@v6
         with:
           node-version: 22
           cache: npm
@@ -179,7 +179,7 @@ jobs:
           gh release create "v$VERSION" --title "Vitals $VERSION" --notes-file out/notes.md $prerelease \
             "out/Vitals-$VERSION.dmg" "out/Vitals-$VERSION-arm64.tar.gz" out/SHA256SUMS
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v6
         if: github.ref_type != 'tag'
         with:
           name: release-${{ steps.version.outputs.version }}
