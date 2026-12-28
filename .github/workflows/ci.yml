@@ -18,7 +18,7 @@ jobs:
     steps:
       - uses: actions/checkout@v7
 
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@v6
         with:
           node-version: 22
           cache: npm
@@ -54,17 +54,20 @@ jobs:
 
       # The release script is never run by CI, but a broken one is found
       # here rather than on tag day: the dry run applies its edits to copies
-      # and prints the diff, and the notes extractor must find the
-      # Unreleased section. Both must print something.
+      # and prints the diff, and the notes extractor must find a section.
+      # Both must print something. The extractor is checked against the
+      # latest released section, not Unreleased: Unreleased is legitimately
+      # empty right after a release, and the extractor exits 1 on an empty
+      # section by design, so it cannot serve as the test fixture.
       - name: Release script dry run
         run: |
           scripts/release.sh --dry-run 9.9.9 | tee /dev/stderr | grep -q '9\.9\.9'
-          scripts/changelog-section.sh Unreleased | grep -q .
+          scripts/changelog-section.sh 0.1.0 | grep -q .
 
       - name: Bundle
         run: make bundle
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v6
         with:
           name: Vitals.app
           path: dist/Vitals.app
