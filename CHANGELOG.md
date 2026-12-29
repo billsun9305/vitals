@@ -6,6 +6,18 @@ uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Added
+
+- **Menu bar icon display modes** — *Menu Bar Display* in the tray dropdown
+  switches the status item between the original text readout (the default),
+  an icon-only ECG trace, and the trace plus the CPU percentage, for
+  crowded or notched menu bars. The icon encodes state in colour and shape
+  (normal, warning, critical, still sampling, sampler failed) from the
+  panel's 70%/90% thresholds, the kernel memory-pressure and thermal
+  signals, and a three-sample CPU debounce; the full numbers move to the
+  tooltip and accessibility value, and the update dot to the icon's corner.
+  The choice persists in `NSUserDefaults` (`menuBarDisplayMode`).
+
 ### Security
 
 - **`vitals serve` refuses to be triggered by other sites** — a request
