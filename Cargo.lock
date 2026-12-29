@@ -427,9 +427,9 @@ checksum = "f9f8bd3e56ce4dfc153cf470fffbfa98c7620958b312ca5c3a4b8d5181fd13c6"
 
 [[package]]
 name = "macmon"
-version = "0.8.2"
+version = "0.13.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "5df04a421e292536cc4dde4c1b0d783084d7aed8e7151aacc9aadee629473556"
+checksum = "8a12b4d06dcf6187e859c0fb8974dee5d7f8a2db07c0071574576ecaa6d19bd2"
 dependencies = [
  "core-foundation",
  "libc",
