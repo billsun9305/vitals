@@ -9,6 +9,14 @@ updates:
       # bumping one without the others does not build.
       objc2:
         patterns: ["objc2*", "block2"]
+    ignore:
+      # sha2 0.11 needs Rust 1.85, but the workspace rust-version floor
+      # is 1.82. Hold sha2 on 0.10.x until the floor is raised, then
+      # remove this ignore. A versions range is used instead of
+      # update-types because 0.10 -> 0.11 is not a semver-major bump
+      # for a 0.x crate, so a major-only ignore would not stop it.
+      - dependency-name: "sha2"
+        versions: [">=0.11"]
   - package-ecosystem: npm
     directory: /dashboard
     schedule:
