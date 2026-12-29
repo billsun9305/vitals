@@ -95,7 +95,9 @@ Three things to know:
 
 - `/api/snapshot` is served from a cache the server refreshes once a second,
   so it answers instantly but can be up to a second old. `/api/top` and
-  `/api/pressure` are computed per request and take ~200ms.
+  `/api/pressure` each walk the process table (~200ms), so their answers are
+  cached for 2 seconds: polling faster than that reuses the last computation
+  instead of triggering another one.
 - **Every** response is JSON with a `schema_version`, errors included: a 404
   for a mistyped path, a 503 while the first sample is still landing, a 500
   on a sampling failure. You never have to parse a bare string.
@@ -107,7 +109,12 @@ Three things to know:
   (`localhost.`), and any letter case. Refused: everything else, including a
   name that merely *contains* one of them (`localhost.evil.com`) and any
   request carrying two `Host` headers. Sending no `Host` at all is allowed,
-  since HTTP/1.0 clients do not send one and a browser always does.
+  since HTTP/1.0 clients do not send one and a browser always does. For the
+  same reason a request carrying a non-loopback `Origin` is refused with
+  403 — that is a page on another site, which must not be able to make the
+  server work even when it cannot read the answer — and only `GET` is
+  served (anything else is a 405). Sending no `Origin`, as curl does, is
+  allowed.
 
 Unlike the CLI, `/api/pressure` does not write the trend baseline. A polling
 client should not keep resetting the window the swap-growth rules measure

@@ -6,6 +6,17 @@ uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Security
+
+- **`vitals serve` refuses to be triggered by other sites** — a request
+  carrying a non-loopback `Origin` is now refused with 403 and only `GET`
+  is served (405 otherwise), so a page on any website can no longer make
+  the server repeatedly enumerate the process table via a `no-cors` fetch
+  it cannot even read. `/api/top` and `/api/pressure` answers are also
+  cached for 2 seconds, capping how often that work can be triggered at
+  all. The dashboard (same-origin) and local tools like curl (no `Origin`)
+  are unaffected.
+
 ## [0.1.0] - 2026-09-10
 
 The first release. Everything below is new.
