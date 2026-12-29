@@ -356,3 +356,62 @@ re-sign), `login-item off` → `not-registered`, `login-item on` →
 real build it still reads `enabled`. The System Settings listing and the
 dropdown toggle are visual and **pending** the same session at the
 screen.
+
+## Menu bar display modes: what the icon costs, by construction
+
+The tray now has three presentations — Text (the original digits, still
+the default), Icon, and Icon + CPU — chosen from the dropdown and
+persisted in `NSUserDefaults`. This section records what the icon modes
+are built to cost. **It has not been measured on hardware yet**; the
+figures below are design properties, not readings, and the measurement
+that would settle them is described at the end.
+
+What does not change in any mode: the sampler, the cadence, and the rule
+that an unchanged display state touches no AppKit. The controller
+recomputes one comparable `DisplayState` per sample (mode, icon state,
+badge, appearance, title, tooltip) and applies only the fields that
+moved. In Text mode that is exactly the old behaviour — one `setTitle:`
+when the digits change, and the appearance is not even read.
+
+The icon modes add three things, each bounded:
+
+- **Cached images, rendered once per variant.** Each (state, badge,
+  appearance) combination is one 24×18pt `NSImage` built with a drawing
+  handler — the SF Symbol tinted by state, the accent update dot
+  composited into a corner the canvas always reserves, so the item width
+  never moves. Variants are built lazily and cached; at most twenty can
+  exist (five states × badge × light/dark), and a tray that never leaves
+  Normal builds one or two. There is no animation and no per-tick
+  drawing: a state change swaps in an already-rendered image.
+- **A tooltip that follows the numbers.** The full status text (CPU,
+  memory, level, update availability) is the icon's tooltip and
+  accessibility value, so it changes whenever the rounded numbers do —
+  most samples. That is one `setToolTip:` and one accessibility-value
+  set per such sample, with no menu bar redraw; the image and title are
+  only touched when they themselves move. This is the one place the icon
+  modes do strictly more per tick than Text, and it is string-setting,
+  not drawing or sampling.
+- **One appearance read per sample.** So a light/dark flip recolours the
+  glyph on the next sample, the button's `effectiveAppearance` is read
+  once per tick in the icon modes. It is a property read on an object
+  already in hand, in the same class as the per-tick power-source read;
+  if the appearance has not changed, nothing is written.
+
+The level computation itself is arithmetic over the snapshot the tick
+already has — the panel's 70%/90% thresholds, the kernel memory-pressure
+and thermal signals, and a three-sample streak counter for CPU. It does
+not call `pressure::evaluate`, which walks the process table to name
+suspects; that stays dropdown/dashboard work.
+
+**Pending measurement.** On the M1 Pro above, release build, menu
+closed: cumulative CPU time for the tray pid (`ps -o time= -p <pid>`)
+over 60s in each of the three modes on a quiet machine, then
+`vmmap --summary` footprint in Icon mode after forcing a warning state
+(so a second cached variant exists). The expectation to test is that
+all three modes land inside the noise band of the 0.183% quiet-machine
+baseline and the footprint does not move outside it either; until that
+run exists, no number here should be quoted as measured. The visual
+side — glyph size and tint on light and dark menu bars, the badge dot's
+placement, the rectangle variants reading as warning/critical at menu
+bar size — likewise needs eyes on a real menu bar, which CI cannot
+provide.

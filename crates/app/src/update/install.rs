@@ -30,6 +30,44 @@ use super::release::{expected_sum, Release, Source, UpdateError, Version};
 /// The tarball's one top-level entry, and the name the bundle keeps.
 pub const BUNDLE_NAME: &str = "Vitals.app";
 
+// Hard ceilings on everything an update can make this process fetch or
+// write. The real numbers are tiny — the binary is ~1.4 MB and the
+// release tarball ~1.8 MB — so every limit below is one to two orders
+// of magnitude of headroom for growth, while still being a bound a
+// hostile or broken server (or a compromised release asset) cannot
+// spend past: no unbounded download filling the disk, no archive bomb
+// unpacking until the volume is full. They are enforced while bytes
+// stream (see `http.rs`) and before anything is unpacked (see
+// `unpack_with_limits`), never after the fact.
+
+/// `SHA256SUMS` is one line per asset; 1 MiB is thousands of assets.
+pub const MAX_SUMS_BYTES: u64 = 1024 * 1024;
+
+/// The tarball: ~55x the current artifact.
+pub const MAX_ARCHIVE_BYTES: u64 = 100 * 1024 * 1024;
+
+/// Total unpacked size across every entry: ~350x the current bundle,
+/// and 5x the largest tarball that may arrive, so even a maximally
+/// compressible archive is bounded.
+const MAX_UNPACKED_BYTES: u64 = 500 * 1024 * 1024;
+
+/// Entry count: the bundle has a handful of files; 10,000 is room for
+/// a future that ships resources, not for an inode flood.
+const MAX_ARCHIVE_ENTRIES: usize = 10_000;
+
+/// The unpack ceilings, as a value so tests can inject small ones
+/// instead of building a 500 MB archive to prove the bound.
+#[derive(Clone, Copy)]
+struct UnpackLimits {
+    max_total_bytes: u64,
+    max_entries: usize,
+}
+
+const UNPACK_LIMITS: UnpackLimits = UnpackLimits {
+    max_total_bytes: MAX_UNPACKED_BYTES,
+    max_entries: MAX_ARCHIVE_ENTRIES,
+};
+
 /// A downloaded, verified, unpacked bundle waiting in a staging directory.
 ///
 /// Dropping it without calling `swap_into` deletes the directory.
@@ -123,9 +161,12 @@ pub fn prepare_in(dir: PathBuf, source: &Source, release: &Release) -> Result<St
         )));
     }
 
-    // Step 2: download. The sums first, so a bad tarball is never kept.
-    let sums_path = http::download(&release.sums_url, &staged.dir)?;
-    let archive_path = http::download(&release.archive_url, &staged.dir)?;
+    // Step 2: download, each under its ceiling. The sums first, so a
+    // bad tarball is never kept. An over-limit body aborts the transfer
+    // mid-stream and returns through `Staged`'s `Drop`, which removes
+    // the staging directory — partial downloads included.
+    let sums_path = http::download(&release.sums_url, &staged.dir, MAX_SUMS_BYTES)?;
+    let archive_path = http::download(&release.archive_url, &staged.dir, MAX_ARCHIVE_BYTES)?;
 
     // Step 3: verify.
     let sums = std::fs::read_to_string(&sums_path)?;
@@ -246,13 +287,49 @@ fn sha256_of(path: &Path) -> Result<[u8; 32], UpdateError> {
 }
 
 /// Unpack `archive` into `into`, requiring its top level to be exactly
-/// `Vitals.app`. Two passes over the gzip stream: a listing, then the
-/// unpack, so nothing is written before the shape is known.
+/// `Vitals.app`, under the production ceilings.
 fn unpack(archive: &Path, into: &Path) -> Result<(), UpdateError> {
+    unpack_with_limits(archive, into, UNPACK_LIMITS)
+}
+
+/// Two passes over the gzip stream: a listing, then the unpack, so
+/// nothing is written before the shape is known. The listing pass is
+/// also where the ceilings bite: entry count and the sum of declared
+/// sizes are checked as the headers stream past, so an archive bomb is
+/// refused before a single byte of it reaches the disk. Declared sizes
+/// are what the unpack pass will write — a tar entry's data is exactly
+/// its header's size — and the unpack pass counts again as it goes, so
+/// even an archive that changed between the passes (it cannot: it is a
+/// file in the private staging directory) could not write past the
+/// bound. On any refusal the caller drops `Staged`, which removes the
+/// staging directory and whatever partial unpack it holds.
+fn unpack_with_limits(
+    archive: &Path,
+    into: &Path,
+    limits: UnpackLimits,
+) -> Result<(), UpdateError> {
     let mut top = BTreeSet::new();
+    let mut entries = 0usize;
+    let mut total_bytes = 0u64;
     let mut listing = tar::Archive::new(flate2::read::GzDecoder::new(File::open(archive)?));
     for entry in listing.entries()? {
         let entry = entry?;
+        entries += 1;
+        if entries > limits.max_entries {
+            return Err(UpdateError::BadRelease(format!(
+                "archive has more than {} entries",
+                limits.max_entries
+            )));
+        }
+        total_bytes = total_bytes
+            .checked_add(entry.size())
+            .ok_or_else(|| UpdateError::BadRelease("archive entry sizes overflow".to_string()))?;
+        if total_bytes > limits.max_total_bytes {
+            return Err(UpdateError::BadRelease(format!(
+                "archive unpacks to more than {} bytes",
+                limits.max_total_bytes
+            )));
+        }
         let path = entry.path()?;
         let first = path
             .components()
@@ -277,7 +354,25 @@ fn unpack(archive: &Path, into: &Path) -> Result<(), UpdateError> {
     // unpacked (the default), so no quarantine flag arrives with the bytes;
     // modes are applied masked to 0o777, so executable bits do.
     archive.set_overwrite(false);
-    archive.unpack(into)?;
+    let mut written = 0u64;
+    for entry in archive.entries()? {
+        let mut entry = entry?;
+        written = written
+            .checked_add(entry.size())
+            .ok_or_else(|| UpdateError::BadRelease("archive entry sizes overflow".to_string()))?;
+        if written > limits.max_total_bytes {
+            return Err(UpdateError::BadRelease(format!(
+                "archive unpacks to more than {} bytes",
+                limits.max_total_bytes
+            )));
+        }
+        if !entry.unpack_in(into)? {
+            return Err(UpdateError::BadRelease(format!(
+                "archive entry escapes the staging directory: {}",
+                entry.path()?.display()
+            )));
+        }
+    }
     Ok(())
 }
 
@@ -312,4 +407,94 @@ fn bundle_version(app: &Path) -> Result<Version, UpdateError> {
         .to_string();
     Version::parse(&text)
         .map_err(|e| UpdateError::BadRelease(format!("CFBundleShortVersionString: {e}")))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A gzipped tar of `entries` (path, contents), written to a file in
+    /// `dir`. Small limits are injected by the tests, so no fixture here
+    /// is anywhere near the production ceilings.
+    fn make_archive(dir: &Path, entries: &[(&str, &[u8])]) -> PathBuf {
+        let path = dir.join("Vitals.tar.gz");
+        let file = File::create(&path).unwrap();
+        let gz = flate2::write::GzEncoder::new(file, flate2::Compression::fast());
+        let mut tar = tar::Builder::new(gz);
+        for (name, contents) in entries {
+            let mut header = tar::Header::new_gnu();
+            header.set_size(contents.len() as u64);
+            header.set_mode(0o644);
+            header.set_cksum();
+            tar.append_data(&mut header, name, *contents).unwrap();
+        }
+        tar.into_inner().unwrap().finish().unwrap();
+        path
+    }
+
+    #[test]
+    fn an_archive_over_the_unpacked_limit_is_refused_before_writing() {
+        let dir = tempfile::tempdir().unwrap();
+        let archive = make_archive(dir.path(), &[("Vitals.app/big", &[b'x'; 64])]);
+        let into = tempfile::tempdir().unwrap();
+        let limits = UnpackLimits {
+            max_total_bytes: 16,
+            max_entries: 100,
+        };
+        match unpack_with_limits(&archive, into.path(), limits) {
+            Err(UpdateError::BadRelease(reason)) => {
+                assert!(reason.contains("more than 16 bytes"), "{reason}")
+            }
+            other => panic!("expected BadRelease(limit), got {other:?}"),
+        }
+        // Refused in the listing pass: nothing was unpacked.
+        assert!(!into.path().join(BUNDLE_NAME).exists());
+    }
+
+    #[test]
+    fn an_archive_over_the_entry_limit_is_refused_before_writing() {
+        let dir = tempfile::tempdir().unwrap();
+        let archive = make_archive(
+            dir.path(),
+            &[
+                ("Vitals.app/a", b"a"),
+                ("Vitals.app/b", b"b"),
+                ("Vitals.app/c", b"c"),
+            ],
+        );
+        let into = tempfile::tempdir().unwrap();
+        let limits = UnpackLimits {
+            max_total_bytes: 1024,
+            max_entries: 2,
+        };
+        match unpack_with_limits(&archive, into.path(), limits) {
+            Err(UpdateError::BadRelease(reason)) => {
+                assert!(reason.contains("more than 2 entries"), "{reason}")
+            }
+            other => panic!("expected BadRelease(limit), got {other:?}"),
+        }
+        assert!(!into.path().join(BUNDLE_NAME).exists());
+    }
+
+    #[test]
+    fn an_archive_within_the_limits_unpacks() {
+        let dir = tempfile::tempdir().unwrap();
+        let archive = make_archive(
+            dir.path(),
+            &[
+                ("Vitals.app/Contents/Info.plist", b"plist"),
+                ("Vitals.app/Contents/MacOS/vitals", b"binary"),
+            ],
+        );
+        let into = tempfile::tempdir().unwrap();
+        let limits = UnpackLimits {
+            max_total_bytes: 1024,
+            max_entries: 100,
+        };
+        unpack_with_limits(&archive, into.path(), limits).unwrap();
+        assert_eq!(
+            std::fs::read(into.path().join("Vitals.app/Contents/MacOS/vitals")).unwrap(),
+            b"binary"
+        );
+    }
 }

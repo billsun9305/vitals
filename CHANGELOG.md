@@ -6,6 +6,46 @@ uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Added
+
+- **Menu bar icon display modes** — *Menu Bar Display* in the tray dropdown
+  switches the status item between the original text readout (the default),
+  an icon-only ECG trace, and the trace plus the CPU percentage, for
+  crowded or notched menu bars. The icon encodes state in colour and shape
+  (normal, warning, critical, still sampling, sampler failed) from the
+  panel's 70%/90% thresholds, the kernel memory-pressure and thermal
+  signals, and a three-sample CPU debounce; the full numbers move to the
+  tooltip and accessibility value, and the update dot to the icon's corner.
+  The choice persists in `NSUserDefaults` (`menuBarDisplayMode`).
+
+### Security
+
+- **`vitals serve` refuses to be triggered by other sites** — a request
+  carrying a non-loopback `Origin` is now refused with 403 and only `GET`
+  is served (405 otherwise), so a page on any website can no longer make
+  the server repeatedly enumerate the process table via a `no-cors` fetch
+  it cannot even read. `/api/top` and `/api/pressure` answers are also
+  cached for 2 seconds, capping how often that work can be triggered at
+  all. The dashboard (same-origin) and local tools like curl (no `Origin`)
+  are unaffected.
+- **The updater refuses oversized downloads and archives** — `SHA256SUMS`
+  is capped at 1 MiB and the tarball at 100 MiB, enforced while the body
+  streams (the transfer is cancelled the moment it crosses the limit, and
+  the partial file is removed), and unpacking is capped at 500 MiB total
+  across at most 10,000 entries, checked from the archive listing before
+  anything is written. The real artifact is ~1.8 MB, so these are bounds
+  against a hostile or broken server, not sizes anyone should meet.
+
+### Fixed
+
+- **A failing sampler no longer serves old data as live** — sampler
+  errors were swallowed and the cached snapshot served forever with a
+  fresh-looking 200. The server now tracks the last successful sample;
+  past 10 seconds without one, `/api/snapshot` and `/api/pressure`
+  answer 503 naming the age and the sampler's last error. The dashboard
+  shows that message, marks the last good sample as not live, and offers
+  a Retry button alongside its automatic per-second retry.
+
 ## [0.1.0] - 2026-09-10
 
 The first release. Everything below is new.
