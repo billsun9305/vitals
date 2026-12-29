@@ -33,6 +33,11 @@ objc2-app-kit = { workspace = true, features = [
   "NSResponder", "NSView", "NSMenu", "NSMenuItem", "NSApplication", "NSFont",
   "NSColor", "NSWorkspace", "NSGraphics", "NSBezierPath", "NSGraphicsContext",
   "NSWindow", "NSScreen", "NSRunningApplication",
+  # The icon display modes (tray/display.rs): SF Symbol images and their
+  # configuration, the button's image position, the effective appearance,
+  # and the accessibility label/value traits.
+  "NSImage", "NSCell", "NSFontDescriptor", "NSAppearance",
+  "NSAccessibilityProtocols",
 ] }
 # Full default features (the crate's own huge DOM/legacy-WebKit surface
 # included): these are extern declarations resolved against the system's

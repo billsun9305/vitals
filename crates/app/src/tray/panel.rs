@@ -21,6 +21,8 @@ use std::cell::RefCell;
 use vitals_core::ring::Ring;
 use vitals_core::schema::{CoreKind, PressureLevel, Snapshot};
 
+use super::status_item::{level, mem_level, Level};
+
 pub const PANEL_WIDTH: f64 = 300.0;
 /// Derived from `layout`, not hand-maintained: see `panel_height_is_the_layout_height`.
 pub const PANEL_HEIGHT: f64 = 271.0;
@@ -30,9 +32,6 @@ pub const PANEL_HEIGHT: f64 = 271.0;
 /// the menu places a custom view).
 const PAD: f64 = 16.0;
 const BAR_GAP: f64 = 3.0;
-/// Headline value turns orange here and red at `CRIT_PCT`.
-const WARN_PCT: f32 = 70.0;
-const CRIT_PCT: f32 = 90.0;
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Rect {
@@ -168,42 +167,6 @@ pub fn sparkline_points(values: &[f32], width: f64, height: f64) -> Vec<(f64, f6
             (i as f64 * step, (y * 10.0).round() / 10.0)
         })
         .collect()
-}
-
-/// How loudly a headline value should be coloured.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Level {
-    Normal,
-    Warn,
-    Crit,
-}
-
-pub fn level(pct: f32) -> Level {
-    if pct >= CRIT_PCT {
-        Level::Crit
-    } else if pct >= WARN_PCT {
-        Level::Warn
-    } else {
-        Level::Normal
-    }
-}
-
-/// Memory is judged by the kernel's own pressure signal first — that is
-/// what actually makes a Mac feel slow — and by the used fraction only as a
-/// fallback for when the signal is unavailable.
-pub fn mem_level(used_mb: u64, total_mb: u64, pressure: PressureLevel) -> Level {
-    match pressure {
-        PressureLevel::Critical => Level::Crit,
-        PressureLevel::Warning => Level::Warn,
-        PressureLevel::Normal => Level::Normal,
-        PressureLevel::Unknown => {
-            if total_mb == 0 {
-                Level::Normal
-            } else {
-                level(used_mb as f32 / total_mb as f32 * 100.0)
-            }
-        }
-    }
 }
 
 /// `27.4` — one decimal, never a unit; the caller places "GB".
@@ -724,39 +687,6 @@ mod tests {
     fn sparkline_with_one_point_does_not_divide_by_zero() {
         let pts = sparkline_points(&[42.0], 100.0, 20.0);
         assert_eq!(pts, vec![(0.0, 8.4)]);
-    }
-
-    #[test]
-    fn headline_values_escalate_at_seventy_and_ninety() {
-        assert_eq!(level(69.9), Level::Normal);
-        assert_eq!(level(70.0), Level::Warn);
-        assert_eq!(level(89.9), Level::Warn);
-        assert_eq!(level(90.0), Level::Crit);
-    }
-
-    #[test]
-    fn memory_trusts_the_kernel_pressure_signal_over_the_used_fraction() {
-        // 20% used but the kernel says warning: warning wins. This is the
-        // case a compressed-memory Mac actually presents.
-        assert_eq!(
-            mem_level(6_000, 32_768, PressureLevel::Warning),
-            Level::Warn
-        );
-        assert_eq!(
-            mem_level(6_000, 32_768, PressureLevel::Critical),
-            Level::Crit
-        );
-        // 95% used but the kernel is fine: fine.
-        assert_eq!(
-            mem_level(31_000, 32_768, PressureLevel::Normal),
-            Level::Normal
-        );
-        // No signal: fall back to the fraction.
-        assert_eq!(
-            mem_level(31_000, 32_768, PressureLevel::Unknown),
-            Level::Crit
-        );
-        assert_eq!(mem_level(1, 0, PressureLevel::Unknown), Level::Normal);
     }
 
     #[test]

@@ -8,7 +8,8 @@
 //! an observer here needs the same treatment.
 //!
 //! The only work done per tick is one power-source read, a non-blocking
-//! `try_recv` and, when a string actually changed, one `setTitle:`.
+//! `try_recv` and, when the display state actually changed, the AppKit
+//! calls for the fields that moved (see `display`).
 //!
 //! Three properties of `vitals-core`'s sampler shape this file:
 //!
@@ -47,8 +48,11 @@ use vitals_core::sysctl::mem_pressure_level;
 use vitals_core::thermal::{low_power_mode, on_battery, thermal_state};
 
 use super::child::DashboardProcess;
+use super::display::{self, DisplayItems, IconCache};
 use super::panel::PanelView;
-use super::status_item::{format_title, TitleState};
+use super::status_item::{
+    icon_state, signal_level, CpuDebounce, DisplayMode, DisplayState, IconState,
+};
 use super::update_ui::{self, UpdateIvars};
 use crate::update::release::Source;
 
@@ -67,13 +71,6 @@ const MIN_POLL_MS: u32 = 1_000;
 /// transient: the worker keeps looping and the next sample will clear it.
 const SAMPLER_STOPPED: &str = "sampler thread stopped";
 
-/// Shown in the menu bar before the first sample lands.
-const PLACEHOLDER_TITLE: &str = "…";
-
-/// Shown in the menu bar once the worker is gone for good. Deliberately not
-/// a number: stale numbers that never move again are worse than no numbers.
-const FAILED_TITLE: &str = "⚠";
-
 pub struct Ivars {
     pub(super) status_item: Retained<NSStatusItem>,
     /// The custom-drawn dropdown view hosted in item 0. Fed only while the
@@ -82,9 +79,19 @@ pub struct Ivars {
     handle: SamplerHandle,
     cadence: Arc<Cadence>,
     state: Cell<TrayState>,
-    /// Last title handed to AppKit, badge included, so an unchanged tick costs nothing.
-    pub(super) last_title: RefCell<TitleState>,
-    last_snapshot: RefCell<Option<Snapshot>>,
+    /// How the status item presents itself; persisted, see `display`.
+    pub(super) display_mode: Cell<DisplayMode>,
+    /// The icon's current state, from the last sample or failure.
+    pub(super) icon_state: Cell<IconState>,
+    /// The debounced CPU contribution to `icon_state`.
+    debounce: RefCell<CpuDebounce>,
+    /// The *Menu Bar Display* submenu rows.
+    pub(super) display_items: DisplayItems,
+    /// Rendered icon variants, built lazily; see `display`.
+    pub(super) icon_cache: RefCell<IconCache>,
+    /// Last display state handed to AppKit, so an unchanged tick costs nothing.
+    pub(super) last_display: RefCell<Option<DisplayState>>,
+    pub(super) last_snapshot: RefCell<Option<Snapshot>>,
     last_error: RefCell<Option<String>>,
     timer: RefCell<Option<Retained<NSTimer>>>,
     /// Period the live timer was created with; `None` means no timer.
@@ -198,6 +205,16 @@ define_class!(
             self.toggle_login_item();
         }
 
+        #[unsafe(method(selectDisplayMode:))]
+        fn select_display_mode_action(&self, sender: *mut AnyObject) {
+            // The row's tag carries the mode (see `DisplayMode::tag`).
+            // SAFETY: the sender is one of the mode rows installed by
+            // `install_display_items`, an `NSMenuItem`, for the duration
+            // of this call.
+            let tag = unsafe { (*(sender as *const NSMenuItem)).tag() };
+            self.select_display_mode(tag);
+        }
+
         #[unsafe(method(updateCheckDone:))]
         fn update_check_done(&self, _n: *mut NSNotification) {
             // Posted from the check thread; hop exactly like `powerChanged:`.
@@ -263,6 +280,7 @@ define_class!(
         fn menu_will_open(&self, _menu: &NSMenu) {
             self.refresh_update_items();
             self.refresh_login_item();
+            self.refresh_display_items();
             self.mutate_state(|s| s.menu_open = true);
             // Paint what we already have rather than waiting a tick. `show`,
             // not `push_sample`: the last snapshot is not a new point.
@@ -302,7 +320,6 @@ impl Controller {
             button.setFont(Some(&NSFont::monospacedDigitSystemFontOfSize_weight(
                 size, 0.0,
             )));
-            button.setTitle(&NSString::from_str(PLACEHOLDER_TITLE));
         }
 
         let panel = PanelView::new(mtm);
@@ -326,10 +343,12 @@ impl Controller {
             handle,
             cadence,
             state: Cell::new(state),
-            last_title: RefCell::new(TitleState {
-                title: PLACEHOLDER_TITLE.to_string(),
-                badge: false,
-            }),
+            display_mode: Cell::new(display::load_mode()),
+            icon_state: Cell::new(IconState::Pending),
+            debounce: RefCell::new(CpuDebounce::new()),
+            display_items: DisplayItems::new(mtm),
+            icon_cache: RefCell::new(IconCache::new()),
+            last_display: RefCell::new(None),
             last_snapshot: RefCell::new(None),
             last_error: RefCell::new(None),
             timer: RefCell::new(None),
@@ -353,6 +372,7 @@ impl Controller {
         }
         menu.addItem(&dashboard);
 
+        this.install_display_items(&menu);
         this.install_update_items(&menu);
 
         let quit = NSMenuItem::new(mtm);
@@ -379,6 +399,10 @@ impl Controller {
 
         menu.setDelegate(Some(ProtocolObject::from_ref(&*this)));
         status_item.setMenu(Some(&menu));
+        // Paint the pending state in the persisted mode — dimmed icon or
+        // placeholder digits — rather than a blank item until the first
+        // sample lands.
+        this.refresh_display();
 
         this.observe_notifications();
         this.sync_timer();
@@ -561,11 +585,18 @@ impl Controller {
         });
 
         *self.ivars().last_error.borrow_mut() = None;
-        self.set_title(&format_title(&snapshot));
+        // CPU is debounced, the kernel signals are not; the icon takes
+        // the worse of the two. The snapshot is stored before refreshing
+        // so the display state is computed from the sample just taken.
+        let cpu = self.ivars().debounce.borrow_mut().update(snapshot.cpu_pct);
+        self.ivars()
+            .icon_state
+            .set(icon_state(cpu, signal_level(&snapshot)));
         if self.ivars().state.get().menu_open {
             self.ivars().panel.push_sample(&snapshot);
         }
         *self.ivars().last_snapshot.borrow_mut() = Some(snapshot);
+        self.refresh_display();
         // The first sample retires the fast start-up poll.
         self.sync_timer();
     }
@@ -589,7 +620,8 @@ impl Controller {
             if unexplained {
                 *self.ivars().last_error.borrow_mut() = Some(message);
             }
-            self.set_title(FAILED_TITLE);
+            self.ivars().icon_state.set(IconState::Failed);
+            self.refresh_display();
             self.sync_timer(); // tears the poll timer down for good
         } else {
             let unchanged = self.ivars().last_error.borrow().as_deref() == Some(message.as_str());
@@ -608,33 +640,5 @@ impl Controller {
                 self.ivars().panel.show_error(error);
             }
         }
-    }
-
-    fn set_title(&self, title: &str) {
-        let next = TitleState {
-            title: title.to_string(),
-            badge: self.ivars().update.state.borrow().available.is_some(),
-        };
-        if *self.ivars().last_title.borrow() == next {
-            return; // budget rule: only touch AppKit when the string changed
-        }
-        let mtm = MainThreadMarker::from(self);
-        if let Some(button) = self.ivars().status_item.button(mtm) {
-            let (text, badge) = next.render();
-            match (badge, button.font()) {
-                (Some(range), Some(font)) => {
-                    button.setAttributedTitle(&update_ui::styled(&text, &font, range))
-                }
-                _ => button.setTitle(&NSString::from_str(&text)),
-            }
-        }
-        *self.ivars().last_title.borrow_mut() = next;
-    }
-
-    /// Redraw for a badge change alone: the digits are unchanged, so this
-    /// is a no-op unless `available` moved.
-    pub(super) fn refresh_title(&self) {
-        let title = self.ivars().last_title.borrow().title.clone();
-        self.set_title(&title);
     }
 }
