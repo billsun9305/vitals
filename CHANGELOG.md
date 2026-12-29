@@ -16,6 +16,13 @@ uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   cached for 2 seconds, capping how often that work can be triggered at
   all. The dashboard (same-origin) and local tools like curl (no `Origin`)
   are unaffected.
+- **The updater refuses oversized downloads and archives** — `SHA256SUMS`
+  is capped at 1 MiB and the tarball at 100 MiB, enforced while the body
+  streams (the transfer is cancelled the moment it crosses the limit, and
+  the partial file is removed), and unpacking is capped at 500 MiB total
+  across at most 10,000 entries, checked from the archive listing before
+  anything is written. The real artifact is ~1.8 MB, so these are bounds
+  against a hostile or broken server, not sizes anyone should meet.
 
 ## [0.1.0] - 2026-09-10
 

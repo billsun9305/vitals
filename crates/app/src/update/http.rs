@@ -1,31 +1,45 @@
-//! HTTP over `NSURLSession`: one function that fetches a small body into
-//! memory and one that downloads to a file.
+//! HTTP over `NSURLSession`, with a hard ceiling on every body.
 //!
-//! Both block the calling thread — they are only ever called from the
-//! checker's and the installer's worker threads — and both build a fresh
-//! ephemeral session per call and invalidate it afterwards, so nothing
-//! lingers between checks (the idle budget in `docs/budget.md`). Two
-//! timeouts bound that: `timeoutIntervalForRequest` caps idle time (10 s
-//! between bytes) and `timeoutIntervalForResource` caps the whole transfer
-//! (10 min), because the idle timer alone resets on every byte and a
-//! trickling connection could otherwise hold the session, the worker
-//! thread and its socket open forever — nothing of a request may outlive
-//! it.
+//! Two entry points: `fetch` (a small body into memory) and `download`
+//! (a body streamed to a file). Both block the calling thread — they are
+//! only ever called from the checker's and the installer's worker
+//! threads — and both build a fresh ephemeral session per call and
+//! invalidate it afterwards, so nothing lingers between checks (the
+//! idle budget in `docs/budget.md`). Two timeouts bound that:
+//! `timeoutIntervalForRequest` caps idle time (10 s between bytes) and
+//! `timeoutIntervalForResource` caps the whole transfer (10 min),
+//! because the idle timer alone resets on every byte and a trickling
+//! connection could otherwise hold the session, the worker thread and
+//! its socket open forever — nothing of a request may outlive it.
 //!
-//! The completion block runs on a queue of the session's choosing, never
-//! on the caller's thread, so it must not hand Objective-C objects back
-//! across: it copies what it needs into plain Rust values and sends them
-//! down an `mpsc` channel, the same rule `tray/child.rs` follows for the
-//! launch completion handler.
+//! The size ceiling is enforced *while the body streams*, not after it
+//! has landed: a delegate receives each chunk, counts it, and cancels
+//! the task the moment the count crosses the caller's limit (a
+//! `Content-Length` already over the limit is refused before the first
+//! byte). The completion-handler API this replaced could only report a
+//! finished download, which for a hostile or broken server means the
+//! disk and the memory are spent before anyone gets to say no. What
+//! the limits are is the caller's business — see `install.rs` for the
+//! sums/tarball numbers and why they are what they are.
+//!
+//! Delegate callbacks run on a queue of the session's choosing, never
+//! on the caller's thread, so they must not hand Objective-C objects
+//! back across: they copy what they need into plain Rust values behind
+//! a mutex and send the result down an `mpsc` channel, the same rule
+//! `tray/child.rs` follows for the launch completion handler.
 
+use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::ptr::NonNull;
-use std::sync::mpsc;
+use std::sync::{mpsc, Mutex};
 
 use objc2::rc::Retained;
+use objc2::runtime::{NSObject, NSObjectProtocol, ProtocolObject};
+use objc2::{define_class, msg_send, AnyThread, DefinedClass};
 use objc2_foundation::{
-    NSData, NSError, NSFileManager, NSHTTPURLResponse, NSMutableURLRequest, NSString,
-    NSURLResponse, NSURLSession, NSURLSessionConfiguration, NSURL,
+    NSData, NSError, NSHTTPURLResponse, NSMutableURLRequest, NSString, NSURLResponse, NSURLSession,
+    NSURLSessionConfiguration, NSURLSessionDataDelegate, NSURLSessionDataTask,
+    NSURLSessionDelegate, NSURLSessionResponseDisposition, NSURLSessionTask,
+    NSURLSessionTaskDelegate,
 };
 
 use super::release::UpdateError;
@@ -42,6 +56,11 @@ pub const TIMEOUT_S: f64 = 10.0;
 /// minutes is far more than a ~10 MB tarball needs on a slow link.
 const RESOURCE_TIMEOUT_S: f64 = 600.0;
 
+/// Ceiling for the `releases/latest` JSON `fetch` reads into memory. The
+/// real document is a few KB plus release notes; 10 MiB is generous
+/// headroom for notes nobody will write, and still a bound.
+const MAX_JSON_BYTES: u64 = 10 * 1024 * 1024;
+
 /// A request to `url` carrying exactly `headers`. Nothing else — no
 /// token, no cookie. Shared by `fetch` and `download`, which each send a
 /// different header set: see their own docs for why.
@@ -49,7 +68,7 @@ fn request(
     url: &str,
     headers: &[(&str, &str)],
 ) -> Result<Retained<NSMutableURLRequest>, UpdateError> {
-    let ns_url = NSURL::URLWithString(&NSString::from_str(url))
+    let ns_url = objc2_foundation::NSURL::URLWithString(&NSString::from_str(url))
         .ok_or_else(|| UpdateError::Http(format!("not a URL: {url}")))?;
     let req = NSMutableURLRequest::requestWithURL(&ns_url);
     for (field, value) in headers {
@@ -61,76 +80,222 @@ fn request(
     Ok(req)
 }
 
-/// One session per call: ephemeral (no cache, no cookie jar, nothing on
-/// disk) with the request and resource timeouts above. The caller
-/// invalidates it.
-fn session() -> Retained<NSURLSession> {
+/// Where a streamed body goes: memory for `fetch`, the destination file
+/// for `download`, so a tarball never has to fit in RAM to be bounded.
+enum Sink {
+    Memory(Vec<u8>),
+    File(std::fs::File),
+}
+
+/// Everything the delegate callbacks share. Behind a mutex because the
+/// callbacks arrive on the session's queue while the caller waits on
+/// the channel; in practice the queue is serial, so the lock is never
+/// contended, but the type system does not know that.
+struct DownloadState {
+    max_bytes: u64,
+    received: u64,
+    sink: Sink,
+    /// The first failure worth reporting, recorded where it happens so
+    /// the cancellation it triggers (which completes with
+    /// `NSURLErrorCancelled`) does not overwrite the real reason.
+    failure: Option<String>,
+    /// Whether a 2xx response was accepted. A completion with no
+    /// response at all is an error, not an empty body.
+    responded: bool,
+    done: Option<mpsc::Sender<Result<Vec<u8>, String>>>,
+}
+
+struct DownloadIvars {
+    state: Mutex<DownloadState>,
+}
+
+define_class!(
+    // SAFETY:
+    // - NSObject has no subclassing requirements.
+    // - `CappedDownload` does not implement `Drop`.
+    #[unsafe(super(NSObject))]
+    #[name = "VitalsCappedDownload"]
+    #[ivars = DownloadIvars]
+    struct CappedDownload;
+
+    impl CappedDownload {}
+
+    unsafe impl NSObjectProtocol for CappedDownload {}
+
+    unsafe impl NSURLSessionDelegate for CappedDownload {}
+
+    unsafe impl NSURLSessionTaskDelegate for CappedDownload {
+        // The trait's generated name, verbatim; renaming it would not implement it.
+        #[allow(non_snake_case)]
+        #[unsafe(method(URLSession:task:didCompleteWithError:))]
+        fn URLSession_task_didCompleteWithError(
+            &self,
+            _session: &NSURLSession,
+            _task: &NSURLSessionTask,
+            error: Option<&NSError>,
+        ) {
+            let (done, result) = {
+                let mut state = self.ivars().state.lock().unwrap();
+                let result = if let Some(failure) = state.failure.take() {
+                    Err(failure)
+                } else if let Some(error) = error {
+                    Err(error.localizedDescription().to_string())
+                } else if !state.responded {
+                    Err("no response".to_string())
+                } else {
+                    match std::mem::replace(&mut state.sink, Sink::Memory(Vec::new())) {
+                        Sink::Memory(body) => Ok(body),
+                        // The bytes are already in the file, written
+                        // unbuffered as they arrived; nothing to hand back.
+                        Sink::File(_) => Ok(Vec::new()),
+                    }
+                };
+                (state.done.take(), result)
+            };
+            if let Some(done) = done {
+                let _ = done.send(result);
+            }
+        }
+    }
+
+    unsafe impl NSURLSessionDataDelegate for CappedDownload {
+        // The trait's generated name, verbatim; renaming it would not implement it.
+        #[allow(non_snake_case)]
+        #[unsafe(method(URLSession:dataTask:didReceiveResponse:completionHandler:))]
+        unsafe fn URLSession_dataTask_didReceiveResponse_completionHandler(
+            &self,
+            _session: &NSURLSession,
+            _data_task: &NSURLSessionDataTask,
+            response: &NSURLResponse,
+            completion_handler: &block2::DynBlock<dyn Fn(NSURLSessionResponseDisposition)>,
+        ) {
+            let disposition = {
+                let mut state = self.ivars().state.lock().unwrap();
+                // A declared length already over the ceiling is refused
+                // before a byte of body is read. An undeclared length
+                // (-1) is fine: the per-chunk count in didReceiveData is
+                // the bound that cannot be lied to.
+                let declared = response.expectedContentLength();
+                let failure = match response.downcast_ref::<NSHTTPURLResponse>() {
+                    Some(http) if !(200..300).contains(&http.statusCode()) => {
+                        Some(format!("HTTP {}", http.statusCode()))
+                    }
+                    Some(_) if declared > 0 && declared as u64 > state.max_bytes => Some(format!(
+                        "response is {declared} bytes, over the {}-byte limit",
+                        state.max_bytes
+                    )),
+                    Some(_) => None,
+                    None => Some("not an HTTP response".to_string()),
+                };
+                match failure {
+                    Some(failure) => {
+                        state.failure = Some(failure);
+                        NSURLSessionResponseDisposition::Cancel
+                    }
+                    None => {
+                        state.responded = true;
+                        NSURLSessionResponseDisposition::Allow
+                    }
+                }
+            };
+            completion_handler.call((disposition,));
+        }
+
+        // The trait's generated name, verbatim; renaming it would not implement it.
+        #[allow(non_snake_case)]
+        #[unsafe(method(URLSession:dataTask:didReceiveData:))]
+        fn URLSession_dataTask_didReceiveData(
+            &self,
+            _session: &NSURLSession,
+            data_task: &NSURLSessionDataTask,
+            data: &NSData,
+        ) {
+            let bytes = data.to_vec();
+            let over = {
+                let mut state = self.ivars().state.lock().unwrap();
+                if state.failure.is_some() {
+                    return;
+                }
+                // The count is checked before the chunk is kept, so at
+                // most one chunk past the ceiling is ever in hand and
+                // none of it is written anywhere.
+                if state.received + bytes.len() as u64 > state.max_bytes {
+                    state.failure = Some(format!(
+                        "response exceeds the {}-byte limit",
+                        state.max_bytes
+                    ));
+                    true
+                } else {
+                    state.received += bytes.len() as u64;
+                    let written = match &mut state.sink {
+                        Sink::Memory(body) => {
+                            body.extend_from_slice(&bytes);
+                            Ok(())
+                        }
+                        Sink::File(file) => file.write_all(&bytes),
+                    };
+                    match written {
+                        Ok(()) => false,
+                        Err(e) => {
+                            state.failure = Some(format!("writing the download: {e}"));
+                            true
+                        }
+                    }
+                }
+            };
+            if over {
+                data_task.cancel();
+            }
+        }
+    }
+);
+
+impl CappedDownload {
+    fn new(state: DownloadState) -> Retained<Self> {
+        let this = Self::alloc().set_ivars(DownloadIvars {
+            state: Mutex::new(state),
+        });
+        // SAFETY: `init` on a freshly allocated `NSObject` subclass whose
+        // ivars were just set is the designated initializer with no
+        // further requirements.
+        unsafe { msg_send![super(this), init] }
+    }
+}
+
+/// `GET url` with `headers`, streaming the body into `sink` and refusing
+/// anything over `max_bytes` as it arrives. Returns the body for a
+/// memory sink, an empty vec for a file sink.
+fn get_capped(
+    url: &str,
+    headers: &[(&str, &str)],
+    max_bytes: u64,
+    sink: Sink,
+) -> Result<Vec<u8>, UpdateError> {
+    let req = request(url, headers)?;
+    let (tx, rx) = mpsc::channel::<Result<Vec<u8>, String>>();
+    let delegate = CappedDownload::new(DownloadState {
+        max_bytes,
+        received: 0,
+        sink,
+        failure: None,
+        responded: false,
+        done: Some(tx),
+    });
     let config = NSURLSessionConfiguration::ephemeralSessionConfiguration();
     config.setTimeoutIntervalForRequest(TIMEOUT_S);
     config.setTimeoutIntervalForResource(RESOURCE_TIMEOUT_S);
-    NSURLSession::sessionWithConfiguration(&config)
-}
-
-/// Turn the `(response, error)` pair every completion handler receives
-/// into `Ok(())` for a 2xx or the reason it was not one.
-///
-/// # Safety
-/// `response` and `error` must be the pointers a completion handler was
-/// given, valid for the duration of the call.
-unsafe fn status_of(response: *mut NSURLResponse, error: *mut NSError) -> Result<(), String> {
-    if let Some(error) = NonNull::new(error) {
-        // SAFETY: per this function's contract.
-        return Err(unsafe { error.as_ref() }.localizedDescription().to_string());
-    }
-    let Some(response) = NonNull::new(response) else {
-        return Err("no response".to_string());
+    // SAFETY: the delegate is a complete `NSURLSessionDataDelegate`; the
+    // session retains it until invalidated, and `delegate` here keeps it
+    // alive until the result is in either way. A nil queue means the
+    // session creates a serial one for the callbacks.
+    let session = unsafe {
+        NSURLSession::sessionWithConfiguration_delegate_delegateQueue(
+            &config,
+            Some(ProtocolObject::from_ref(&*delegate)),
+            None,
+        )
     };
-    // SAFETY: per this function's contract.
-    let response = unsafe { response.as_ref() };
-    match response.downcast_ref::<NSHTTPURLResponse>() {
-        Some(http) => {
-            let code = http.statusCode();
-            if (200..300).contains(&code) {
-                Ok(())
-            } else {
-                Err(format!("HTTP {code}"))
-            }
-        }
-        None => Err("not an HTTP response".to_string()),
-    }
-}
-
-/// `GET url`, the whole body in memory. For the `releases/latest` JSON —
-/// the one request that actually goes to `api.github.com`, so it is the
-/// only one that sends the GitHub REST headers.
-pub fn fetch(url: &str) -> Result<Vec<u8>, UpdateError> {
-    let user_agent = format!("vitals/{}", env!("CARGO_PKG_VERSION"));
-    let req = request(
-        url,
-        &[
-            ("Accept", "application/vnd.github+json"),
-            ("X-GitHub-Api-Version", "2022-11-28"),
-            ("User-Agent", user_agent.as_str()),
-        ],
-    )?;
-    let session = session();
-    let (tx, rx) = mpsc::channel::<Result<Vec<u8>, String>>();
-    let handler = block2::RcBlock::new(
-        move |data: *mut NSData, response: *mut NSURLResponse, error: *mut NSError| {
-            // SAFETY: the three pointers are what NSURLSession hands its
-            // completion handler, valid for this call.
-            let result = unsafe { status_of(response, error) }.and_then(|()| {
-                NonNull::new(data)
-                    // SAFETY: as above.
-                    .map(|d| unsafe { d.as_ref() }.to_vec())
-                    .ok_or_else(|| "empty body".to_string())
-            });
-            let _ = tx.send(result);
-        },
-    );
-    // SAFETY: `req` is a complete request, and the session retains the
-    // block until it has run, so it outlives the task.
-    let task = unsafe { session.dataTaskWithRequest_completionHandler(&req, &handler) };
+    let task = session.dataTaskWithRequest(&req);
     task.resume();
     let result = rx
         .recv()
@@ -139,62 +304,64 @@ pub fn fetch(url: &str) -> Result<Vec<u8>, UpdateError> {
     result.map_err(|reason| UpdateError::Http(format!("{url}: {reason}")))
 }
 
-/// `GET url` to a file in `dir`, named after the URL's last path segment.
-/// For `SHA256SUMS` and the tarball — both served from
-/// `releases/download/…`, which 302s to `objects.githubusercontent.com`
-/// (I3): the GitHub REST headers have no business going there, and
-/// `Accept: application/vnd.github+json` on a route that content-negotiates
-/// on `Accept` is exactly the kind of thing that could turn a redirect
-/// into something else. Send only `User-Agent` and a plain binary
-/// `Accept`.
-pub fn download(url: &str, dir: &Path) -> Result<PathBuf, UpdateError> {
+/// `GET url`, the whole body in memory. For the `releases/latest` JSON —
+/// the one request that actually goes to `api.github.com`, so it is the
+/// only one that sends the GitHub REST headers.
+pub fn fetch(url: &str) -> Result<Vec<u8>, UpdateError> {
+    fetch_capped(url, MAX_JSON_BYTES)
+}
+
+fn fetch_capped(url: &str, max_bytes: u64) -> Result<Vec<u8>, UpdateError> {
+    let user_agent = format!("vitals/{}", env!("CARGO_PKG_VERSION"));
+    get_capped(
+        url,
+        &[
+            ("Accept", "application/vnd.github+json"),
+            ("X-GitHub-Api-Version", "2022-11-28"),
+            ("User-Agent", user_agent.as_str()),
+        ],
+        max_bytes,
+        Sink::Memory(Vec::new()),
+    )
+}
+
+/// `GET url` to a file in `dir`, named after the URL's last path segment,
+/// refusing a body over `max_bytes` while it streams. For `SHA256SUMS`
+/// and the tarball — both served from `releases/download/…`, which 302s
+/// to `objects.githubusercontent.com` (I3): the GitHub REST headers have
+/// no business going there, and `Accept: application/vnd.github+json` on
+/// a route that content-negotiates on `Accept` is exactly the kind of
+/// thing that could turn a redirect into something else. Send only
+/// `User-Agent` and a plain binary `Accept`.
+///
+/// A failed download leaves no file behind: the partial body of a
+/// refused or interrupted transfer is removed, so nothing downstream
+/// can mistake it for the real thing.
+pub fn download(url: &str, dir: &Path, max_bytes: u64) -> Result<PathBuf, UpdateError> {
     let name = url
         .rsplit('/')
         .next()
         .filter(|n| !n.is_empty() && !n.contains('?'))
         .ok_or_else(|| UpdateError::Http(format!("no file name at the end of {url}")))?;
     let dest = dir.join(name);
+    let file = std::fs::File::create(&dest)?;
     let user_agent = format!("vitals/{}", env!("CARGO_PKG_VERSION"));
-    let req = request(
+    let result = get_capped(
         url,
         &[
             ("User-Agent", user_agent.as_str()),
             ("Accept", "application/octet-stream"),
         ],
-    )?;
-    let session = session();
-    let (tx, rx) = mpsc::channel::<Result<(), String>>();
-    // The block runs on another thread, so it gets a `PathBuf` (Send) and
-    // builds its own `NSURL` there, rather than capturing one from here.
-    let dest_for_block = dest.clone();
-    let handler = block2::RcBlock::new(
-        move |location: *mut NSURL, response: *mut NSURLResponse, error: *mut NSError| {
-            // SAFETY: the three pointers are what NSURLSession hands its
-            // completion handler, valid for this call.
-            let result = unsafe { status_of(response, error) }.and_then(|()| {
-                let location = NonNull::new(location).ok_or_else(|| "no file".to_string())?;
-                // The temporary file is deleted when this block returns,
-                // so it is moved now, on this thread.
-                let dest =
-                    NSURL::fileURLWithPath(&NSString::from_str(&dest_for_block.to_string_lossy()));
-                NSFileManager::defaultManager()
-                    // SAFETY: as above.
-                    .moveItemAtURL_toURL_error(unsafe { location.as_ref() }, &dest)
-                    .map_err(|e| e.localizedDescription().to_string())
-            });
-            let _ = tx.send(result);
-        },
+        max_bytes,
+        Sink::File(file),
     );
-    // SAFETY: as in `fetch`.
-    let task = unsafe { session.downloadTaskWithRequest_completionHandler(&req, &handler) };
-    task.resume();
-    let result = rx
-        .recv()
-        .map_err(|_| UpdateError::Http(format!("{url}: download abandoned")))?;
-    session.finishTasksAndInvalidate();
-    result
-        .map(|()| dest)
-        .map_err(|reason| UpdateError::Http(format!("{url}: {reason}")))
+    match result {
+        Ok(_) => Ok(dest),
+        Err(e) => {
+            let _ = std::fs::remove_file(&dest);
+            Err(e)
+        }
+    }
 }
 
 #[cfg(test)]
@@ -321,6 +488,7 @@ mod tests {
         let path = download(
             &format!("{}/Vitals-0.2.0-arm64.tar.gz", fx.base),
             dir.path(),
+            1024,
         )
         .unwrap();
         assert_eq!(path, dir.path().join("Vitals-0.2.0-arm64.tar.gz"));
@@ -337,6 +505,7 @@ mod tests {
         download(
             &format!("{}/Vitals-0.2.0-arm64.tar.gz", fx.base),
             dir.path(),
+            1024,
         )
         .unwrap();
         let headers = fx.headers.lock().unwrap().clone();
@@ -358,8 +527,82 @@ mod tests {
     fn download_of_a_404_leaves_no_file() {
         let fx = serve(vec![]);
         let dir = tempfile::tempdir().unwrap();
-        let result = download(&format!("{}/SHA256SUMS", fx.base), dir.path());
+        let result = download(&format!("{}/SHA256SUMS", fx.base), dir.path(), 1024);
         assert!(matches!(result, Err(UpdateError::Http(_))), "{result:?}");
         assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn download_over_the_limit_is_refused_and_leaves_no_file() {
+        // The fixture declares its Content-Length, so this is refused at
+        // the response, before the body is read.
+        let fx = serve(vec![(
+            "/big.tar.gz",
+            200,
+            b"0123456789abcdef0123456789abcdef",
+        )]);
+        let dir = tempfile::tempdir().unwrap();
+        let result = download(&format!("{}/big.tar.gz", fx.base), dir.path(), 16);
+        match result {
+            Err(UpdateError::Http(reason)) => {
+                assert!(reason.contains("limit"), "{reason}")
+            }
+            other => panic!("expected Http(limit), got {other:?}"),
+        }
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn download_at_exactly_the_limit_is_accepted() {
+        let fx = serve(vec![("/exact.tar.gz", 200, b"0123456789abcdef")]);
+        let dir = tempfile::tempdir().unwrap();
+        let path = download(&format!("{}/exact.tar.gz", fx.base), dir.path(), 16).unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), b"0123456789abcdef");
+    }
+
+    #[test]
+    fn an_undeclared_length_is_still_capped_while_streaming() {
+        // No Content-Length to check up front (HTTP/1.0, body ends at
+        // close): the per-chunk count is the only bound, and it must
+        // refuse the transfer rather than keep what arrived.
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        std::thread::spawn(move || {
+            if let Ok((mut c, _)) = listener.accept() {
+                let mut scratch = [0u8; 1024];
+                let _ = c.read(&mut scratch);
+                let _ = c.write_all(b"HTTP/1.0 200 OK\r\n\r\n");
+                let _ = c.write_all(&[b'x'; 4096]);
+            }
+        });
+        let dir = tempfile::tempdir().unwrap();
+        let result = download(
+            &format!("http://127.0.0.1:{port}/streamed.tar.gz"),
+            dir.path(),
+            1024,
+        );
+        match result {
+            Err(UpdateError::Http(reason)) => {
+                assert!(reason.contains("limit"), "{reason}")
+            }
+            other => panic!("expected Http(limit), got {other:?}"),
+        }
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn fetch_over_the_limit_is_refused() {
+        let fx = serve(vec![(
+            "/releases/latest",
+            200,
+            b"0123456789abcdef0123456789abcdef",
+        )]);
+        match fetch_capped(&format!("{}/releases/latest", fx.base), 16) {
+            Err(UpdateError::Http(reason)) => {
+                assert!(reason.contains("limit"), "{reason}")
+            }
+            other => panic!("expected Http(limit), got {other:?}"),
+        }
     }
 }
