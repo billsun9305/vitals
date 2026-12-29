@@ -294,12 +294,91 @@ impl BodyCache {
     }
 }
 
+/// How old the newest successful sample may be before the snapshot is
+/// refused instead of served.
+///
+/// The sampler ticks once a second while anyone is watching, so 10 s
+/// without a success is ten missed ticks: the sampler is failing (or
+/// its thread died), and the cached snapshot has stopped describing
+/// the machine. Serving it anyway — with a fresh-looking 200 — is how
+/// a dashboard ends up confidently displaying last minute's machine.
+/// Past this age `/api/snapshot` and `/api/pressure` answer 503 with
+/// the reason, and the dashboard shows its error state instead.
+///
+/// The same gate covers the parked sampler: after 10 s with no
+/// requests the sampler parks to cost nothing, so the first request
+/// after a long idle also finds a stale snapshot, gets the 503, and
+/// the next poll (the request itself unparked the sampler) is fresh.
+/// A second of "connecting" on reopening the dashboard is the honest
+/// price of not presenting old data as live.
+const STALE_AFTER: Duration = Duration::from_secs(10);
+
+/// Why a cached snapshot may not be served.
+#[derive(Debug, PartialEq, Eq)]
+enum FreshnessError {
+    /// No sample has ever landed.
+    WarmingUp,
+    /// Samples landed once, but the newest success is this old.
+    Stale(Duration),
+}
+
+/// Decide whether `latest` may be served at `now`, given when the last
+/// sample succeeded. Generic over the payload so the decision — the
+/// part worth pinning — is testable without fabricating a `Snapshot`.
+fn freshness<T>(
+    latest: Option<T>,
+    last_success: Option<Instant>,
+    now: Instant,
+) -> Result<T, FreshnessError> {
+    match (latest, last_success) {
+        (Some(snapshot), Some(at)) => {
+            let age = now.checked_duration_since(at).unwrap_or(Duration::ZERO);
+            if age <= STALE_AFTER {
+                Ok(snapshot)
+            } else {
+                Err(FreshnessError::Stale(age))
+            }
+        }
+        // A snapshot with no success time cannot happen (they are stored
+        // together), and a success time with no snapshot neither; both
+        // resolve as "nothing trustworthy to serve yet".
+        _ => Err(FreshnessError::WarmingUp),
+    }
+}
+
 /// Latest snapshot, refreshed by a background sampler while anyone is watching.
 struct Cache {
     latest: Mutex<Option<Snapshot>>,
+    /// When the sampler last produced a sample. The staleness gate
+    /// reads this, not the snapshot's own timestamp string.
+    last_success: Mutex<Option<Instant>>,
+    /// The sampler's most recent failure, kept so a stale 503 can say
+    /// *why* sampling stopped instead of only that it did. Cleared on
+    /// the next success.
+    last_error: Mutex<Option<String>>,
     last_request: Mutex<Instant>,
     top: BodyCache,
     pressure: BodyCache,
+}
+
+impl Cache {
+    /// The cached snapshot if it is still fresh, else the 503 body
+    /// explaining why not. Shared by `/api/snapshot` and
+    /// `/api/pressure`, which must agree on what "current" means.
+    fn fresh_snapshot(&self) -> Result<Snapshot, String> {
+        let latest = self.latest.lock().unwrap().clone();
+        let last_success = *self.last_success.lock().unwrap();
+        freshness(latest, last_success, Instant::now()).map_err(|e| match e {
+            FreshnessError::WarmingUp => "warming up".to_string(),
+            FreshnessError::Stale(age) => match &*self.last_error.lock().unwrap() {
+                Some(error) => format!(
+                    "sampler stale: no successful sample for {}s (last error: {error})",
+                    age.as_secs()
+                ),
+                None => format!("sampler stale: no successful sample for {}s", age.as_secs()),
+            },
+        })
+    }
 }
 
 /// Open the dashboard, starting a server only if one is not already there.
@@ -444,6 +523,8 @@ pub(crate) fn open_in_browser(addr: &str) {
 pub fn run(port: u16, open_browser: bool) -> Result<(), String> {
     let cache = Arc::new(Cache {
         latest: Mutex::new(None),
+        last_success: Mutex::new(None),
+        last_error: Mutex::new(None),
         last_request: Mutex::new(Instant::now()),
         top: BodyCache::new(),
         pressure: BodyCache::new(),
@@ -475,18 +556,32 @@ pub fn run(port: u16, open_browser: bool) -> Result<(), String> {
             }
         }
 
-        if let Some(Ok(sample)) = handle.try_recv() {
-            let snap = build_snapshot(SnapshotInputs {
-                metrics: &sample.metrics,
-                host: sample.host.clone(),
-                sample_ms: sample.sample_ms,
-                sampled_at: now_rfc3339(),
-                mem_pressure: mem_pressure_level(),
-                thermal_state: thermal_state(),
-                load_avg: load_avg(),
-                uptime_s: uptime_s(),
-            });
-            *bg.latest.lock().unwrap() = Some(snap);
+        // A sampler failure is recorded, not swallowed: the cached
+        // snapshot stops being refreshed, `last_success` stops
+        // advancing, and once it is `STALE_AFTER` old the endpoints
+        // answer 503 with this error instead of serving the old
+        // snapshot as if it were live. The snapshot itself is kept —
+        // it becomes servable again the moment a sample succeeds.
+        match handle.try_recv() {
+            Some(Ok(sample)) => {
+                let snap = build_snapshot(SnapshotInputs {
+                    metrics: &sample.metrics,
+                    host: sample.host.clone(),
+                    sample_ms: sample.sample_ms,
+                    sampled_at: now_rfc3339(),
+                    mem_pressure: mem_pressure_level(),
+                    thermal_state: thermal_state(),
+                    load_avg: load_avg(),
+                    uptime_s: uptime_s(),
+                });
+                *bg.latest.lock().unwrap() = Some(snap);
+                *bg.last_success.lock().unwrap() = Some(Instant::now());
+                *bg.last_error.lock().unwrap() = None;
+            }
+            Some(Err(e)) => {
+                *bg.last_error.lock().unwrap() = Some(e);
+            }
+            None => {}
         }
         std::thread::sleep(Duration::from_millis(250));
     });
@@ -531,10 +626,10 @@ pub fn run(port: u16, open_browser: bool) -> Result<(), String> {
         *cache.last_request.lock().unwrap() = Instant::now();
         let r = route(request.url());
         let response = match r {
-            Route::Snapshot => match cache.latest.lock().unwrap().clone() {
-                Some(s) => Response::from_string(serde_json::to_string(&s).unwrap())
+            Route::Snapshot => match cache.fresh_snapshot() {
+                Ok(s) => Response::from_string(serde_json::to_string(&s).unwrap())
                     .with_header(json_header()),
-                None => Response::from_string(error_body("warming up"))
+                Err(e) => Response::from_string(error_body(&e))
                     .with_header(json_header())
                     .with_status_code(503),
             },
@@ -557,11 +652,11 @@ pub fn run(port: u16, open_browser: bool) -> Result<(), String> {
             // Calling the collecting variant here would stand up a second
             // `macmon::Sampler` on every poll and sample the SoC alongside
             // our own worker.
-            Route::Pressure => match cache.latest.lock().unwrap().clone() {
-                None => Response::from_string(error_body("warming up"))
+            Route::Pressure => match cache.fresh_snapshot() {
+                Err(e) => Response::from_string(error_body(&e))
                     .with_header(json_header())
                     .with_status_code(503),
-                Some(snap) => {
+                Ok(snap) => {
                     match cache.pressure.get_or_compute_at(Instant::now(), || {
                         crate::cli::pressure_from_snapshot(snap, crate::cli::Baseline::ReadOnly)
                             .and_then(|v| serde_json::to_string(&v).map_err(|e| e.to_string()))
@@ -749,6 +844,38 @@ mod tests {
         // for the rest of the window.
         let retried = cache.get_or_compute_at(t0, || Ok::<String, String>("fine".into()));
         assert_eq!(retried.unwrap(), "fine");
+    }
+
+    #[test]
+    fn a_snapshot_is_served_only_while_the_sampler_is_succeeding() {
+        let t0 = Instant::now();
+        // Nothing sampled yet: warming up, whatever the clock says.
+        assert_eq!(
+            freshness::<&str>(None, None, t0),
+            Err(FreshnessError::WarmingUp)
+        );
+        // Fresh, and at the boundary: served.
+        assert_eq!(freshness(Some("snap"), Some(t0), t0), Ok("snap"));
+        assert_eq!(
+            freshness(Some("snap"), Some(t0), t0 + STALE_AFTER),
+            Ok("snap")
+        );
+        // Past the boundary the old snapshot is refused, with its age,
+        // rather than served as if it described the machine now. This
+        // is the sampler-failure case: successes stopped at t0.
+        assert_eq!(
+            freshness(
+                Some("snap"),
+                Some(t0),
+                t0 + STALE_AFTER + Duration::from_secs(5)
+            ),
+            Err(FreshnessError::Stale(STALE_AFTER + Duration::from_secs(5)))
+        );
+        // A snapshot without a success time is not trustworthy either.
+        assert_eq!(
+            freshness(Some("snap"), None, t0),
+            Err(FreshnessError::WarmingUp)
+        );
     }
 
     /// Answer one connection with `reply`, then stop. Returns the address.

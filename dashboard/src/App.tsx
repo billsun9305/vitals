@@ -23,7 +23,14 @@ const TOP_AND_PRESSURE_POLL_MS = 5000
 
 async function getJSON<T>(path: string): Promise<T> {
   const r = await fetch(path)
-  if (!r.ok) throw new Error(`${path} → HTTP ${r.status}`)
+  if (!r.ok) {
+    // Every error body is JSON with an `error` message (docs/agents.md);
+    // surface the server's own words — "sampler stale: no successful
+    // sample for 42s (last error: …)" tells the user what happened in a
+    // way "HTTP 503" does not.
+    const body = (await r.json().catch(() => null)) as { error?: string } | null
+    throw new Error(body?.error ?? `${path} → HTTP ${r.status}`)
+  }
   return (await r.json()) as T
 }
 
@@ -79,6 +86,14 @@ export default function App() {
   useVisiblePolling(pollSnapshot, SNAPSHOT_POLL_MS)
   useVisiblePolling(pollExtras, TOP_AND_PRESSURE_POLL_MS)
 
+  // Polling already retries every second on its own; the button is for
+  // the human who wants to ask again *now* rather than watch a stale
+  // page and wonder whether anything is still trying.
+  const retryNow = useCallback(() => {
+    void pollSnapshot()
+    void pollExtras()
+  }, [pollSnapshot, pollExtras])
+
   // One slice, applied to everything below the range control, so every chart
   // and tile agrees on what "the last N minutes" means.
   const window = useMemo(() => {
@@ -92,10 +107,20 @@ export default function App() {
   if (!snap) {
     return (
       <main className="screen">
-        <p>
-          <strong>{error ? 'Vitals is not responding' : 'Connecting to vitals…'}</strong>
-          {error ? <code>{error}</code> : 'first sample on its way'}
-        </p>
+        <div>
+          <p>
+            <strong>{error ? 'Vitals is not responding' : 'Connecting to vitals…'}</strong>
+            {error ? <code>{error}</code> : 'first sample on its way'}
+          </p>
+          {error && (
+            <p className="screen-retry">
+              Retrying automatically every second.{' '}
+              <button type="button" className="retry-button" onClick={retryNow}>
+                Retry now
+              </button>
+            </p>
+          )}
+        </div>
       </main>
     )
   }
@@ -137,7 +162,12 @@ export default function App() {
       <div className="toolbar">
         <RangeControl value={range} onChange={setRange} />
         {error ? (
-          <span className="stale-note">Reconnecting — showing the last good sample · {error}</span>
+          <span className="stale-note" role="alert">
+            Not live — showing the last good sample, retrying every second · {error}{' '}
+            <button type="button" className="retry-button" onClick={retryNow}>
+              Retry now
+            </button>
+          </span>
         ) : (
           <span className="meta">live · 1 s</span>
         )}
