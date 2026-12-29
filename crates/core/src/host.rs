@@ -18,14 +18,21 @@ pub fn host_from_soc(soc: &SocInfo, ncpu: usize) -> Host {
 }
 
 /// 1 / 5 / 15 minute load averages.
+///
+/// sysinfo 0.40 made this fallible for unsupported OSes; on macOS it
+/// always succeeds, and zeros are the honest fallback if that ever
+/// changes (the pressure verdict treats them as an idle machine, which
+/// is the safe direction for a number we could not read).
 pub fn load_avg() -> [f64; 3] {
-    let l = System::load_average();
-    [l.one, l.five, l.fifteen]
+    match System::load_average() {
+        Ok(l) => [l.one, l.five, l.fifteen],
+        Err(_) => [0.0; 3],
+    }
 }
 
 /// Seconds since boot.
 pub fn uptime_s() -> u64 {
-    System::uptime()
+    System::uptime().unwrap_or(0)
 }
 
 /// Logical CPU count — the denominator for load-average saturation.

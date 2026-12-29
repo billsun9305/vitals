@@ -97,7 +97,12 @@ pub fn collect() -> Vec<ProcSample> {
         .with_memory()
         .with_exe(UpdateKind::OnlyIfNotSet);
 
-    let mut sys = System::new();
+    // sysinfo 0.40 constructors are fallible for unsupported OSes; on
+    // macOS this always succeeds, and an empty table is the honest
+    // fallback if that ever changes.
+    let Ok(mut sys) = System::new() else {
+        return Vec::new();
+    };
     sys.refresh_processes_specifics(ProcessesToUpdate::All, true, kind);
     std::thread::sleep(MINIMUM_CPU_UPDATE_INTERVAL);
     sys.refresh_processes_specifics(ProcessesToUpdate::All, true, kind);
