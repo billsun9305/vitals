@@ -20,7 +20,7 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 libc = "0.2"
 time = { version = "0.3", default-features = false, features = ["std", "formatting"] }
-sysinfo = "0.39"
+sysinfo = "0.40"
 libproc = "0.14"
 clap = { version = "4", features = ["derive"] }
 objc2 = "=0.6.5"
