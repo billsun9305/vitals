@@ -21,7 +21,7 @@ serde_json = "1"
 libc = "0.2"
 time = { version = "0.3", default-features = false, features = ["std", "formatting"] }
 sysinfo = "0.39"
-libproc = "0.14"
+libproc = "0.15"
 clap = { version = "4", features = ["derive"] }
 objc2 = "=0.6.5"
 objc2-foundation = "=0.3.2"
