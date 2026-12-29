@@ -132,6 +132,64 @@ fn host_is_local(request: &tiny_http::Request) -> bool {
     host_is_loopback(host.as_deref())
 }
 
+/// Reject requests carrying a non-loopback `Origin`.
+///
+/// The `Host` check stops a rebinding page *reading* the process table,
+/// but it does not stop an ordinary page on any site from *triggering*
+/// work: `fetch("http://127.0.0.1:9876/api/top", {mode: "no-cors"})`
+/// sends a perfectly local `Host`, and the response being unreadable
+/// does not matter when the point is to make the server enumerate every
+/// process, over and over, on its single request thread — starving the
+/// dashboard behind it. A browser always labels such a request with the
+/// page's `Origin`, so a non-loopback one is refused before any work is
+/// done (and before it can keep the sampler awake: see the request loop).
+/// The dashboard itself is same-origin, so its `Origin` is loopback;
+/// local tools like curl send no `Origin` at all and are let through,
+/// exactly as with a missing `Host`.
+fn origin_is_local(request: &tiny_http::Request) -> bool {
+    let mut origins = request.headers().iter().filter(|h| h.field.equiv("Origin"));
+    let origin = origins.next().map(|h| h.value.as_str().to_string());
+    // Two Origin headers is the same ambiguity as two Host headers, and
+    // gets the same answer.
+    if origins.next().is_some() {
+        return false;
+    }
+    origin_is_loopback(origin.as_deref())
+}
+
+/// The decision `origin_is_local` makes, over the header value alone,
+/// split out for the same reason `host_is_loopback` is: a
+/// `tiny_http::Request` cannot be constructed in a unit test.
+///
+/// A serialized origin is `scheme://authority` and nothing else — no
+/// path, query, fragment or userinfo — so anything carrying one is not a
+/// shape a browser sends and is refused rather than parsed leniently.
+/// That also refuses the opaque origin `null` (sandboxed frames,
+/// `file:` pages), which is precisely a page that must not be able to
+/// trigger work here.
+fn origin_is_loopback(origin: Option<&str>) -> bool {
+    let Some(origin) = origin else {
+        return true;
+    };
+    let Some((scheme, authority)) = origin.split_once("://") else {
+        return false;
+    };
+    if !scheme.eq_ignore_ascii_case("http") && !scheme.eq_ignore_ascii_case("https") {
+        return false;
+    }
+    if authority.is_empty() || authority.contains(['@', '/', '?', '#', ' ']) {
+        return false;
+    }
+    host_is_loopback(Some(authority))
+}
+
+/// Only `GET` is served. Every route here is a read; a `POST` (the other
+/// shape a cross-site page can send without a preflight) has no meaning
+/// and is refused rather than routed as if it were a read.
+fn method_allowed(method: &tiny_http::Method) -> bool {
+    *method == tiny_http::Method::Get
+}
+
 /// The decision `host_is_local` makes, over the header value alone.
 ///
 /// Split out because a `tiny_http::Request` cannot be constructed in a unit
@@ -186,10 +244,62 @@ fn is_port(tail: &str) -> bool {
     }
 }
 
+/// How long a computed `/api/top` or `/api/pressure` body is reused.
+///
+/// Both walk the whole process table (~200 ms of the single request
+/// thread), and the dashboard asks every 5 s, so 2 s of reuse is
+/// invisible to it while capping how often *anyone* — a second tab, an
+/// agent polling hard, a page that somehow got past the Origin check —
+/// can make the server do that work: at most once per endpoint per 2 s,
+/// however fast the requests arrive.
+const EXPENSIVE_TTL: Duration = Duration::from_secs(2);
+
+/// One computed response body, reused for `EXPENSIVE_TTL`.
+///
+/// Errors are not cached: a failed computation is retried on the next
+/// request rather than replayed for the rest of the window.
+struct BodyCache {
+    entry: Mutex<Option<(Instant, String)>>,
+}
+
+impl BodyCache {
+    fn new() -> Self {
+        Self {
+            entry: Mutex::new(None),
+        }
+    }
+
+    /// The cached body if it is still fresh at `now`, else `compute`'s
+    /// result, cached from `now`. The lock is held across `compute`:
+    /// the request loop is single-threaded, so nothing else can be
+    /// waiting on it, and holding it is what makes concurrent callers
+    /// coalesce onto one computation instead of stampeding.
+    fn get_or_compute_at(
+        &self,
+        now: Instant,
+        compute: impl FnOnce() -> Result<String, String>,
+    ) -> Result<String, String> {
+        let mut entry = self.entry.lock().unwrap();
+        if let Some((at, body)) = &*entry {
+            if now
+                .checked_duration_since(*at)
+                .is_some_and(|age| age < EXPENSIVE_TTL)
+            {
+                return Ok(body.clone());
+            }
+        }
+        let body = compute()?;
+        *entry = Some((now, body.clone()));
+        Ok(body)
+    }
+}
+
 /// Latest snapshot, refreshed by a background sampler while anyone is watching.
 struct Cache {
     latest: Mutex<Option<Snapshot>>,
     last_request: Mutex<Instant>,
+    top: BodyCache,
+    pressure: BodyCache,
 }
 
 /// Open the dashboard, starting a server only if one is not already there.
@@ -335,6 +445,8 @@ pub fn run(port: u16, open_browser: bool) -> Result<(), String> {
     let cache = Arc::new(Cache {
         latest: Mutex::new(None),
         last_request: Mutex::new(Instant::now()),
+        top: BodyCache::new(),
+        pressure: BodyCache::new(),
     });
 
     // Per the brief: 1s between samples, matching the tray's own "menu
@@ -387,7 +499,10 @@ pub fn run(port: u16, open_browser: bool) -> Result<(), String> {
     }
 
     for request in server.incoming_requests() {
-        *cache.last_request.lock().unwrap() = Instant::now();
+        // Refusals come before `last_request` is touched: a rejected
+        // request must not count as someone watching, or a page
+        // hammering this port would also keep the background sampler
+        // unparked forever.
         if !host_is_local(&request) {
             let _ = request.respond(
                 Response::from_string(error_body("request rejected: non-local Host header"))
@@ -396,6 +511,24 @@ pub fn run(port: u16, open_browser: bool) -> Result<(), String> {
             );
             continue;
         }
+        if !origin_is_local(&request) {
+            let _ = request.respond(
+                Response::from_string(error_body("request rejected: non-local Origin header"))
+                    .with_header(json_header())
+                    .with_status_code(403),
+            );
+            continue;
+        }
+        if !method_allowed(request.method()) {
+            let _ = request.respond(
+                Response::from_string(error_body("method not allowed: this server only reads"))
+                    .with_header(json_header())
+                    .with_header(Header::from_bytes(&b"Allow"[..], &b"GET"[..]).unwrap())
+                    .with_status_code(405),
+            );
+            continue;
+        }
+        *cache.last_request.lock().unwrap() = Instant::now();
         let r = route(request.url());
         let response = match r {
             Route::Snapshot => match cache.latest.lock().unwrap().clone() {
@@ -405,9 +538,14 @@ pub fn run(port: u16, open_browser: bool) -> Result<(), String> {
                     .with_header(json_header())
                     .with_status_code(503),
             },
-            Route::Top => match crate::cli::collect_top(10) {
-                Ok(t) => Response::from_string(serde_json::to_string(&t).unwrap())
-                    .with_header(json_header()),
+            // Cached for `EXPENSIVE_TTL`: see `BodyCache`. The dashboard
+            // polls every 5 s, so it always sees a fresh computation;
+            // anything asking faster shares one.
+            Route::Top => match cache.top.get_or_compute_at(Instant::now(), || {
+                crate::cli::collect_top(10)
+                    .and_then(|t| serde_json::to_string(&t).map_err(|e| e.to_string()))
+            }) {
+                Ok(body) => Response::from_string(body).with_header(json_header()),
                 Err(e) => Response::from_string(error_body(&e))
                     .with_header(json_header())
                     .with_status_code(500),
@@ -424,9 +562,11 @@ pub fn run(port: u16, open_browser: bool) -> Result<(), String> {
                     .with_header(json_header())
                     .with_status_code(503),
                 Some(snap) => {
-                    match crate::cli::pressure_from_snapshot(snap, crate::cli::Baseline::ReadOnly) {
-                        Ok(v) => Response::from_string(serde_json::to_string(&v).unwrap())
-                            .with_header(json_header()),
+                    match cache.pressure.get_or_compute_at(Instant::now(), || {
+                        crate::cli::pressure_from_snapshot(snap, crate::cli::Baseline::ReadOnly)
+                            .and_then(|v| serde_json::to_string(&v).map_err(|e| e.to_string()))
+                    }) {
+                        Ok(body) => Response::from_string(body).with_header(json_header()),
                         Err(e) => Response::from_string(error_body(&e))
                             .with_header(json_header())
                             .with_status_code(500),
@@ -508,6 +648,107 @@ mod tests {
         }
         // HTTP/1.0 and hand-rolled clients send no Host at all.
         assert!(host_is_loopback(None));
+    }
+
+    #[test]
+    fn only_loopback_origins_are_accepted() {
+        // The dashboard is same-origin, so its Origin is the loopback
+        // address it was served from. Everything else is a page on some
+        // other site trying to make this server work — the `no-cors`
+        // fetch that cannot read the answer but can still trigger the
+        // process-table walk behind it.
+        let cases = [
+            // the dashboard itself, and other local pages
+            ("http://127.0.0.1:9876", true),
+            ("http://localhost:9876", true),
+            ("http://LOCALHOST", true),
+            ("https://[::1]:9876", true),
+            ("http://localhost.", true),
+            // other sites
+            ("https://evil.com", false),
+            ("http://evil.com:9876", false),
+            ("http://localhost.evil.com", false),
+            ("http://127.0.0.1.evil.com", false),
+            // the opaque origin: sandboxed frames and file: pages
+            ("null", false),
+            // not shapes a browser sends as an Origin
+            ("file://", false),
+            ("http://127.0.0.1:9876/api/top", false),
+            ("http://user@127.0.0.1:9876", false),
+            ("127.0.0.1:9876", false),
+            ("", false),
+        ];
+        for (origin, want) in cases {
+            assert_eq!(
+                origin_is_loopback(Some(origin)),
+                want,
+                "Origin: {origin:?} should {} be served",
+                if want { "" } else { "not" }
+            );
+        }
+        // curl and other local tools send no Origin at all.
+        assert!(origin_is_loopback(None));
+    }
+
+    #[test]
+    fn only_get_is_served() {
+        assert!(method_allowed(&tiny_http::Method::Get));
+        for method in [
+            tiny_http::Method::Post,
+            tiny_http::Method::Put,
+            tiny_http::Method::Delete,
+            tiny_http::Method::Head,
+            tiny_http::Method::Options,
+        ] {
+            assert!(!method_allowed(&method), "{method:?} must be refused");
+        }
+    }
+
+    #[test]
+    fn an_expensive_body_is_computed_once_per_ttl_window() {
+        let cache = BodyCache::new();
+        let t0 = Instant::now();
+        let calls = std::cell::Cell::new(0);
+        // Captures only a `Cell`, so the closure is `Copy` and each call
+        // below can hand it over by value.
+        let compute = || {
+            calls.set(calls.get() + 1);
+            Ok::<String, String>(format!("body {}", calls.get()))
+        };
+
+        assert_eq!(cache.get_or_compute_at(t0, compute).unwrap(), "body 1");
+        // Inside the window, however many requests arrive, the work is
+        // not repeated — this is the cap on triggered process walks.
+        for offset_ms in [0, 500, 1_999] {
+            assert_eq!(
+                cache
+                    .get_or_compute_at(t0 + Duration::from_millis(offset_ms), compute)
+                    .unwrap(),
+                "body 1"
+            );
+        }
+        assert_eq!(calls.get(), 1);
+
+        // At the boundary the next request recomputes, once.
+        assert_eq!(
+            cache
+                .get_or_compute_at(t0 + EXPENSIVE_TTL, compute)
+                .unwrap(),
+            "body 2"
+        );
+        assert_eq!(calls.get(), 2);
+    }
+
+    #[test]
+    fn a_failed_computation_is_not_cached() {
+        let cache = BodyCache::new();
+        let t0 = Instant::now();
+        let failed = cache.get_or_compute_at(t0, || Err::<String, String>("boom".into()));
+        assert_eq!(failed.unwrap_err(), "boom");
+        // The very next request retries instead of replaying the error
+        // for the rest of the window.
+        let retried = cache.get_or_compute_at(t0, || Ok::<String, String>("fine".into()));
+        assert_eq!(retried.unwrap(), "fine");
     }
 
     /// Answer one connection with `reply`, then stop. Returns the address.
