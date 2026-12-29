@@ -100,7 +100,13 @@ Three things to know:
   instead of triggering another one.
 - **Every** response is JSON with a `schema_version`, errors included: a 404
   for a mistyped path, a 503 while the first sample is still landing, a 500
-  on a sampling failure. You never have to parse a bare string.
+  on a sampling failure. You never have to parse a bare string. A 503 also
+  means the sampler has stopped succeeding: if no sample has landed for
+  over 10 seconds, `/api/snapshot` and `/api/pressure` refuse to serve the
+  old snapshot as if it were live and answer 503 with the age and the
+  sampler's last error instead. (The first request after the server sat
+  idle — sampler parked — can hit the same 503 once; it unparks the
+  sampler, and the next poll is fresh.)
 - The server refuses any request whose `Host` header is not loopback,
   returning 403. That is deliberate — it blocks a web page from reaching your
   process table by DNS rebinding — so send `Host: localhost` or

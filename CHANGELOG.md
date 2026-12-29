@@ -24,6 +24,16 @@ uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   anything is written. The real artifact is ~1.8 MB, so these are bounds
   against a hostile or broken server, not sizes anyone should meet.
 
+### Fixed
+
+- **A failing sampler no longer serves old data as live** — sampler
+  errors were swallowed and the cached snapshot served forever with a
+  fresh-looking 200. The server now tracks the last successful sample;
+  past 10 seconds without one, `/api/snapshot` and `/api/pressure`
+  answer 503 naming the age and the sampler's last error. The dashboard
+  shows that message, marks the last good sample as not live, and offers
+  a Retry button alongside its automatic per-second retry.
+
 ## [0.1.0] - 2026-09-10
 
 The first release. Everything below is new.
