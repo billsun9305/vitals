@@ -338,6 +338,19 @@ Headline values turn orange at 70% and red at 90%. Nothing redraws while
 the dropdown is closed, and the sampling cadence backs off automatically
 while the display sleeps. See `docs/budget.md` for the measured idle cost.
 
+**Menu Bar Display** in the dropdown chooses how much room the item takes:
+*Text* (the default, CPU and memory digits), *Icon* (just an ECG trace,
+for a crowded or notched menu bar), or *Icon + CPU* (the trace plus the CPU
+percentage). The choice applies immediately and is remembered. In the icon
+modes the trace encodes state in colour and shape together — plain for
+normal, an orange outlined rectangle for warning, a red filled rectangle
+for critical, dimmed before the first sample, an orange warning triangle
+if the sampler dies — using the same 70%/90% thresholds as the dropdown,
+the kernel's memory-pressure and thermal signals, and a three-sample
+debounce on CPU so a momentary spike never recolours the menu bar. The
+digits the icon gives up are in its tooltip and accessibility value, and
+the update dot moves to the icon's top-right corner.
+
 To look at the dropdown without opening a menu — for instance to check it in
 both themes, or its empty and error states — `cargo run --release --example
 render_panel -- /tmp/panel` paints the same `drawRect:` to PNG.
@@ -419,8 +432,8 @@ ask. *Check for Updates…* runs the same check on demand and reports
 either way.
 
 When the latest release is newer, an accent-coloured dot appears after the
-digits in the menu bar and *Update to Vitals x.y.z…* appears at the top of
-the dropdown. *Install and Relaunch* downloads the release's tarball and
+digits in the menu bar (on the icon's corner in the icon display modes) and
+*Update to Vitals x.y.z…* appears at the top of the dropdown. *Install and Relaunch* downloads the release's tarball and
 `SHA256SUMS`, verifies the hash, unpacks next to the bundle, checks that
 the new bundle's version is the release's and — when the running copy is
 signed with a Developer ID — that the new one is validly signed by the
