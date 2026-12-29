@@ -17,6 +17,12 @@ updates:
       # for a 0.x crate, so a major-only ignore would not stop it.
       - dependency-name: "sha2"
         versions: [">=0.11"]
+      # libproc 0.15 also raises its MSRV to Rust 1.85, above the
+      # workspace floor of 1.82. Its API is unchanged for our use, so
+      # this is purely the floor: hold on 0.14.x and remove this ignore
+      # together with the sha2 one when the floor is raised.
+      - dependency-name: "libproc"
+        versions: [">=0.15"]
   - package-ecosystem: npm
     directory: /dashboard
     schedule:
