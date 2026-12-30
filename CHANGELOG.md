@@ -6,6 +6,26 @@ uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Security
+
+- **The updater now requires the update to be Vitals, not just
+  same-team** — the designated requirement a staged bundle must
+  satisfy gains an `identifier "com.billsun.vitals"` clause alongside
+  the Developer ID chain and Team ID checks. Before, any other app
+  signed by the same team would have passed and replaced Vitals; the
+  identifier is part of the signed code directory, so it cannot be
+  edited after signing. Ad-hoc copies still skip the signature check,
+  as before.
+- **The updater refuses hostile archive paths explicitly** — unpacking
+  no longer relies on the tar crate's defaults alone: absolute paths,
+  `..` traversal, entries outside `Vitals.app`, device/fifo/sparse
+  entries, symlink and hardlink targets that escape the bundle, and
+  entries written through a symlink the archive itself plants are all
+  refused in the listing pass, before anything is written. A
+  legitimate bundle symlink (framework `Versions/Current -> A`) still
+  unpacks. Single entries are also capped at 256 MiB, alongside the
+  existing total-size and entry-count ceilings.
+
 ### Changed
 
 - **Building from source now needs Rust 1.95** — the workspace

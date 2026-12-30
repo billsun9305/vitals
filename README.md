@@ -467,7 +467,8 @@ secrets exist, and publishes a GitHub Release with three assets:
 
 The updater also relies on the bundle's `CFBundleShortVersionString`
 equalling the release version, and on a signed release carrying a
-Developer ID signature from the same Team ID as the running copy.
+Developer ID signature from the same Team ID as the running copy, for
+the `com.billsun.vitals` bundle identifier.
 
 **Signing.** Five repository secrets make a release signed and notarized:
 `MACOS_CERT_P12` (a Developer ID Application certificate, base64),
