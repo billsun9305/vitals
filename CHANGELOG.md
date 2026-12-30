@@ -6,6 +6,21 @@ uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Changed
+
+- **The dashboard server's cache thread is event-driven** — it used to
+  wake every 250ms to poll the sampler and check whether anyone was
+  still watching, so a parked, idle server still cost about 0.017%
+  CPU. It now blocks on the sampler channel, waking when a sample
+  lands or at the park deadline 10s after the last accepted request,
+  and blocks indefinitely once parked; the next accepted request
+  unparks the sampler directly. Requests rejected by the
+  Host/Origin/method checks still cannot keep the sampler awake, a
+  snapshot older than 10s is still refused with a 503, and a dead
+  sampler is recorded and stops the thread instead of spinning it.
+  The wakeup is expected to be eliminated, but idle cost has not yet
+  been re-measured on hardware (see `docs/budget.md`).
+
 ### Security
 
 - **A withdrawn update is no longer installed from the parked offer** —

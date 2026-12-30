@@ -6,7 +6,7 @@ use std::time::{Duration, Instant};
 use tiny_http::{Header, Response, Server};
 use vitals_core::cadence::Cadence;
 use vitals_core::host::{load_avg, uptime_s};
-use vitals_core::sample::spawn_sampler;
+use vitals_core::sample::{spawn_sampler, Recv, SAMPLER_STOPPED};
 use vitals_core::schema::{build_snapshot, now_rfc3339, Snapshot, SnapshotInputs};
 use vitals_core::sysctl::mem_pressure_level;
 use vitals_core::thermal::thermal_state;
@@ -346,6 +346,46 @@ fn freshness<T>(
     }
 }
 
+/// How long after the last accepted request the sampler is parked.
+///
+/// The same 10 s as [`STALE_AFTER`], but a different rule: that one
+/// decides when a snapshot is too old to serve, this one decides when
+/// nobody is watching and sampling should stop costing anything. They
+/// are separate constants so tuning one cannot silently retune the
+/// other.
+const PARK_AFTER_IDLE: Duration = Duration::from_secs(10);
+
+/// How the cache thread should wait for the sampler's next result.
+#[derive(Debug, PartialEq, Eq)]
+enum CacheWait {
+    /// Someone has asked recently: block on the sampler channel for at
+    /// most this long, then re-check whether anyone still is.
+    For(Duration),
+    /// Nobody has asked for [`PARK_AFTER_IDLE`]: park the sampler and
+    /// block on the channel with no timeout at all. The next accepted
+    /// request unparks the sampler (see the request loop), and the
+    /// sample that produces is what wakes this thread — there is no
+    /// timer left to wake it for any other reason.
+    Indefinite,
+}
+
+/// The cache thread's wait, from when the last accepted request landed.
+///
+/// The timeout is the time remaining until the park deadline
+/// (`last_request + PARK_AFTER_IDLE`), never a fixed poll interval:
+/// while anyone is watching, samples arrive about once a second and
+/// wake the thread long before the deadline; when they stop asking,
+/// the thread wakes once at the deadline, finds `last_request`
+/// unchanged, and parks. A request that lands during the wait moves
+/// `last_request`, so the wake at the old deadline recomputes a later
+/// one instead of parking under a live dashboard.
+fn cache_wait(last_request: Instant, now: Instant) -> CacheWait {
+    match (last_request + PARK_AFTER_IDLE).checked_duration_since(now) {
+        Some(remaining) if !remaining.is_zero() => CacheWait::For(remaining),
+        _ => CacheWait::Indefinite,
+    }
+}
+
 /// Latest snapshot, refreshed by a background sampler while anyone is watching.
 struct Cache {
     latest: Mutex<Option<Snapshot>>,
@@ -535,26 +575,55 @@ pub fn run(port: u16, open_browser: bool) -> Result<(), String> {
     // plus one measurement window), and the test harness budgets startup
     // time for that instead of forcing a faster steady-state cadence here.
     // The surplus samples a tighter cadence would produce are discarded
-    // anyway: the cache thread below polls at 250ms and keeps only the
-    // newest one.
+    // anyway: the cache thread below keeps only the newest one.
     let cadence = Arc::new(Cadence::new(1_000));
     let handle = spawn_sampler(Arc::clone(&cadence));
     let bg = Arc::clone(&cache);
+    let cache_cadence = Arc::clone(&cadence);
+    // The cache thread is event-driven: it blocks on the sampler
+    // channel and wakes when a result lands, at the park deadline, or
+    // never. It used to wake every 250ms to poll both the channel and
+    // `last_request`, which made a parked, idle server cost a small
+    // but non-zero slice of CPU forever (docs/budget.md) — the one
+    // loop in the product that never parked. Now the only wakeups are
+    // the samples themselves while someone is watching, one wake at
+    // the park deadline after they stop, and none at all while parked:
+    // the request loop unparks the sampler directly, and the sample
+    // that produces is what wakes this thread.
     std::thread::spawn(move || loop {
-        // Park the sampler when nobody has polled for 10s: a closed tab
-        // should cost nothing, which is the whole argument for this face.
-        // Both `park()` and `unpark()` take a mutex and notify a condvar
-        // unconditionally, so only call the one that actually changes
-        // state — otherwise an idle, already-parked server would wake the
-        // sampler thread on every 250ms tick forever.
-        let idle = bg.last_request.lock().unwrap().elapsed() > Duration::from_secs(10);
-        if idle != cadence.is_parked() {
-            if idle {
-                cadence.park();
-            } else {
-                cadence.unpark();
+        let outcome = match cache_wait(*bg.last_request.lock().unwrap(), Instant::now()) {
+            CacheWait::For(timeout) => handle.recv_timeout(timeout),
+            CacheWait::Indefinite => {
+                // Park the sampler when nobody has asked for
+                // `PARK_AFTER_IDLE`: a closed tab should cost nothing,
+                // which is the whole argument for this face. Both
+                // `park()` and `unpark()` take a mutex and notify a
+                // condvar unconditionally, so only call the one that
+                // actually changes state.
+                if !cache_cadence.is_parked() {
+                    cache_cadence.park();
+                }
+                // Re-check after parking, because an accepted request
+                // can land between the `cache_wait` above and the
+                // `park()`: it updates `last_request` and then unparks
+                // if parked, so either it ran before this re-check
+                // (and the fresh `last_request` is seen here) or it
+                // runs after (and sees the parked cadence and unparks
+                // it itself). Without the re-check that interleaving
+                // would park the sampler under a live dashboard until
+                // its next poll happened to unpark it again.
+                if matches!(
+                    cache_wait(*bg.last_request.lock().unwrap(), Instant::now()),
+                    CacheWait::For(_)
+                ) {
+                    if cache_cadence.is_parked() {
+                        cache_cadence.unpark();
+                    }
+                    continue;
+                }
+                handle.recv()
             }
-        }
+        };
 
         // A sampler failure is recorded, not swallowed: the cached
         // snapshot stops being refreshed, `last_success` stops
@@ -562,8 +631,8 @@ pub fn run(port: u16, open_browser: bool) -> Result<(), String> {
         // answer 503 with this error instead of serving the old
         // snapshot as if it were live. The snapshot itself is kept —
         // it becomes servable again the moment a sample succeeds.
-        match handle.try_recv() {
-            Some(Ok(sample)) => {
+        match outcome {
+            Recv::Item(Ok(sample)) => {
                 let snap = build_snapshot(SnapshotInputs {
                     metrics: &sample.metrics,
                     host: sample.host.clone(),
@@ -578,12 +647,35 @@ pub fn run(port: u16, open_browser: bool) -> Result<(), String> {
                 *bg.last_success.lock().unwrap() = Some(Instant::now());
                 *bg.last_error.lock().unwrap() = None;
             }
-            Some(Err(e)) => {
+            Recv::Item(Err(e)) => {
                 *bg.last_error.lock().unwrap() = Some(e);
             }
-            None => {}
+            // The park deadline arrived with no sample. Loop and
+            // re-read `last_request`: a request that landed during the
+            // wait has moved the deadline, and only a genuinely idle
+            // server falls through to parking above.
+            Recv::Timeout => {}
+            // The sampler thread is gone. Record it and stop: there
+            // will never be another sample, so `last_success` stops
+            // advancing and the snapshot goes stale into the 503 path
+            // on its own. Looping instead would spin — a disconnected
+            // channel answers every receive immediately — which is
+            // the busy loop this thread exists to not be.
+            Recv::Disconnected => {
+                // Keep an error the worker already reported, if there
+                // is one: its construction-failure path sends the
+                // reason and then returns, so the disconnect that
+                // follows immediately must not overwrite the reason
+                // with the generic stop. A success would have cleared
+                // `last_error`, so a value still standing here is
+                // genuinely the last thing the worker said.
+                let mut last_error = bg.last_error.lock().unwrap();
+                if last_error.is_none() {
+                    *last_error = Some(SAMPLER_STOPPED.to_string());
+                }
+                break;
+            }
         }
-        std::thread::sleep(Duration::from_millis(250));
     });
 
     let addr = format!("127.0.0.1:{port}");
@@ -594,10 +686,10 @@ pub fn run(port: u16, open_browser: bool) -> Result<(), String> {
     }
 
     for request in server.incoming_requests() {
-        // Refusals come before `last_request` is touched: a rejected
-        // request must not count as someone watching, or a page
-        // hammering this port would also keep the background sampler
-        // unparked forever.
+        // Refusals come before `last_request` is touched and before
+        // the sampler is unparked: a rejected request must not count
+        // as someone watching, or a page hammering this port would
+        // also keep the background sampler awake forever.
         if !host_is_local(&request) {
             let _ = request.respond(
                 Response::from_string(error_body("request rejected: non-local Host header"))
@@ -623,7 +715,20 @@ pub fn run(port: u16, open_browser: bool) -> Result<(), String> {
             );
             continue;
         }
+        // Someone is watching: move the park deadline out and wake
+        // the sampler directly, rather than leaving the cache thread
+        // to notice on a poll. The order matters — `last_request`
+        // first, then the unpark — because the cache thread parks and
+        // then re-reads `last_request`; between the two orderings,
+        // one side always sees the other (see the cache thread). Only
+        // unpark when actually parked: `unpark()` notifies
+        // unconditionally, and a dashboard polling every second must
+        // not wake the sampler worker out of its between-samples wait
+        // on every request.
         *cache.last_request.lock().unwrap() = Instant::now();
+        if cadence.is_parked() {
+            cadence.unpark();
+        }
         let r = route(request.url());
         let response = match r {
             Route::Snapshot => match cache.fresh_snapshot() {
@@ -875,6 +980,55 @@ mod tests {
         assert_eq!(
             freshness(Some("snap"), None, t0),
             Err(FreshnessError::WarmingUp)
+        );
+    }
+
+    #[test]
+    fn the_cache_thread_waits_until_the_park_deadline_and_no_longer() {
+        let t0 = Instant::now();
+        // A request just landed: the whole idle window remains, and
+        // the wait is that window — not a fixed poll interval. Samples
+        // arriving meanwhile wake the thread early; this timeout only
+        // bounds how long it can go without re-checking for a viewer.
+        assert_eq!(cache_wait(t0, t0), CacheWait::For(PARK_AFTER_IDLE));
+        assert_eq!(
+            cache_wait(t0, t0 + Duration::from_secs(4)),
+            CacheWait::For(Duration::from_secs(6))
+        );
+        // Just inside the deadline there is still a wait, however
+        // short; parking early would cut off a viewer who is merely
+        // between polls.
+        assert_eq!(
+            cache_wait(t0, t0 + PARK_AFTER_IDLE - Duration::from_millis(1)),
+            CacheWait::For(Duration::from_millis(1))
+        );
+        // At the deadline, and past it, the wait is indefinite: the
+        // sampler parks and only the next accepted request's unpark —
+        // via the sample it produces — wakes the thread again.
+        assert_eq!(cache_wait(t0, t0 + PARK_AFTER_IDLE), CacheWait::Indefinite);
+        assert_eq!(
+            cache_wait(t0, t0 + PARK_AFTER_IDLE + Duration::from_secs(60)),
+            CacheWait::Indefinite
+        );
+    }
+
+    #[test]
+    fn a_request_during_the_wait_moves_the_park_deadline_out() {
+        let t0 = Instant::now();
+        // The thread went to sleep at t0 with a deadline of t0 + 10s.
+        // A request lands at t0 + 9s; it does not wake the cache
+        // thread (the sampler is already awake, and its next sample
+        // does that), so the thread's timeout still fires at the old
+        // deadline — where re-reading `last_request` must produce a
+        // fresh wait, not a park under the live dashboard.
+        assert_eq!(
+            cache_wait(t0, t0 + Duration::from_secs(9)),
+            CacheWait::For(Duration::from_secs(1))
+        );
+        let last_request = t0 + Duration::from_secs(9);
+        assert_eq!(
+            cache_wait(last_request, t0 + PARK_AFTER_IDLE),
+            CacheWait::For(Duration::from_secs(9))
         );
     }
 

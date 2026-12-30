@@ -96,10 +96,37 @@ macro_rules! skip_without_hardware {
 }
 
 use crate::cadence::Cadence;
-use std::sync::mpsc::{self, Receiver, TryRecvError};
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError, TryRecvError};
 use std::sync::Arc;
+use std::time::Duration;
 
-/// The main thread's end of the sampler worker.
+/// The error reported once the sampler worker thread is gone and every
+/// result it managed to queue has been delivered. It is the only error
+/// that never clears: there is no worker left to produce a later success.
+pub const SAMPLER_STOPPED: &str = "sampler thread stopped";
+
+/// The outcome of a blocking receive on a [`SamplerHandle`].
+///
+/// Disconnection is its own variant rather than an `Err` item so a
+/// blocking consumer can tell "the worker reported a failure and is
+/// still looping" (keep waiting) from "the worker is gone" (stop
+/// waiting — another receive would return at once, forever, and a
+/// consumer that looped on it would spin). [`SamplerHandle::try_recv`]
+/// keeps reporting disconnection as `Err(SAMPLER_STOPPED)`, which is
+/// the shape its existing caller latches on.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Recv<T> {
+    /// A result from the worker, drained to the newest queued success
+    /// exactly as [`SamplerHandle::try_recv`] drains.
+    Item(Result<T, String>),
+    /// Nothing arrived within the timeout. Only
+    /// [`SamplerHandle::recv_timeout`] returns this.
+    Timeout,
+    /// The worker thread is gone and its queue is empty.
+    Disconnected,
+}
+
+/// The receiving end of the sampler worker.
 pub struct SamplerHandle {
     rx: Receiver<Result<Sample, String>>,
     pub cadence: Arc<Cadence>,
@@ -118,18 +145,92 @@ impl SamplerHandle {
     /// so drain to it. An error is returned as soon as it is seen rather than
     /// being discarded by a later success.
     pub fn try_recv(&self) -> Option<Result<Sample, String>> {
-        let mut newest: Option<Result<Sample, String>> = None;
-        loop {
-            match self.rx.try_recv() {
-                Ok(Err(e)) => return Some(Err(e)),
-                Ok(ok) => newest = Some(ok),
-                Err(TryRecvError::Empty) => return newest,
-                // Deliver buffered data first; the next call reports the stop.
-                Err(TryRecvError::Disconnected) => {
-                    return newest.or_else(|| Some(Err("sampler thread stopped".to_string())))
-                }
-            }
+        try_recv_from(&self.rx)
+    }
+
+    /// Block until the worker produces a result or goes away.
+    ///
+    /// For threads that can afford to block — the server's cache thread,
+    /// which has nothing to do between samples — this replaces polling
+    /// the channel on a timer: the thread wakes when a sample actually
+    /// lands, and not before. Never call it from the AppKit main thread;
+    /// that is what [`SamplerHandle::try_recv`] is for.
+    ///
+    /// Drain semantics match `try_recv`: once the first result arrives,
+    /// anything already queued behind it is drained to the newest
+    /// success, and an error is returned as soon as it is seen rather
+    /// than being discarded by a later success (the success stays
+    /// queued for the next call). Buffered results are delivered before
+    /// disconnection is reported, so a worker that queued a final
+    /// sample — or a final error — and then died has that result read
+    /// first, and only the following call returns
+    /// [`Recv::Disconnected`].
+    pub fn recv(&self) -> Recv<Sample> {
+        recv_from(&self.rx)
+    }
+
+    /// Block for at most `timeout` for the worker's next result.
+    ///
+    /// [`Recv::Timeout`] means nothing arrived in the window; the
+    /// handle is unaffected and the next call waits afresh. A zero
+    /// timeout is a non-blocking check that still distinguishes
+    /// [`Recv::Disconnected`] from an empty queue, unlike `try_recv`.
+    /// Drain and disconnection semantics match [`SamplerHandle::recv`].
+    pub fn recv_timeout(&self, timeout: Duration) -> Recv<Sample> {
+        recv_timeout_from(&self.rx, timeout)
+    }
+}
+
+/// Drain everything already queued behind `first`, keeping only the
+/// newest success.
+///
+/// An error short-circuits: it is returned as soon as it is seen, the
+/// successes queued before it are discarded, and anything queued after
+/// it stays for the next receive. That is the one ordering rule every
+/// receive path shares — an error must never be swallowed by a later
+/// success, because the consumer's "sampling is failing" state is set
+/// from it. Disconnection mid-drain likewise just ends the drain: the
+/// buffered success is delivered now and the stop is reported by the
+/// next receive, when the queue is empty.
+fn drain_to_newest<T>(
+    rx: &Receiver<Result<T, String>>,
+    first: Result<T, String>,
+) -> Result<T, String> {
+    let mut newest = first?;
+    loop {
+        match rx.try_recv() {
+            Ok(Ok(value)) => newest = value,
+            Ok(Err(e)) => return Err(e),
+            Err(TryRecvError::Empty | TryRecvError::Disconnected) => return Ok(newest),
         }
+    }
+}
+
+/// [`SamplerHandle::try_recv`] over any payload, so the drain and
+/// disconnection rules are testable without fabricating a [`Sample`]
+/// (which needs real IOReport metrics).
+fn try_recv_from<T>(rx: &Receiver<Result<T, String>>) -> Option<Result<T, String>> {
+    match rx.try_recv() {
+        Ok(first) => Some(drain_to_newest(rx, first)),
+        Err(TryRecvError::Empty) => None,
+        Err(TryRecvError::Disconnected) => Some(Err(SAMPLER_STOPPED.to_string())),
+    }
+}
+
+/// [`SamplerHandle::recv`] over any payload; see [`try_recv_from`].
+fn recv_from<T>(rx: &Receiver<Result<T, String>>) -> Recv<T> {
+    match rx.recv() {
+        Ok(first) => Recv::Item(drain_to_newest(rx, first)),
+        Err(_) => Recv::Disconnected,
+    }
+}
+
+/// [`SamplerHandle::recv_timeout`] over any payload; see [`try_recv_from`].
+fn recv_timeout_from<T>(rx: &Receiver<Result<T, String>>, timeout: Duration) -> Recv<T> {
+    match rx.recv_timeout(timeout) {
+        Ok(first) => Recv::Item(drain_to_newest(rx, first)),
+        Err(RecvTimeoutError::Timeout) => Recv::Timeout,
+        Err(RecvTimeoutError::Disconnected) => Recv::Disconnected,
     }
 }
 
@@ -203,6 +304,130 @@ mod tests {
             "Sampler::new failed: IOReport: permission denied"
         ));
         assert!(!is_missing_channels(""));
+    }
+
+    // The blocking receives are exercised over a plain `i32` payload:
+    // the drain/disconnect rules are the behaviour under test, and a
+    // real `Sample` cannot be fabricated without IOReport metrics.
+    // None of these need hardware, so they run on the CI runner too.
+
+    #[test]
+    fn a_blocking_recv_waits_for_the_worker_instead_of_polling() {
+        let (tx, rx) = mpsc::channel::<Result<i32, String>>();
+        let sender = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(60));
+            let _ = tx.send(Ok(7));
+        });
+        let started = std::time::Instant::now();
+        assert_eq!(recv_from(&rx), Recv::Item(Ok(7)));
+        // It returned the value, and only once the value existed: the
+        // wait is the point. A poll in disguise would still pass the
+        // equality, so pin that the call actually blocked.
+        assert!(
+            started.elapsed() >= std::time::Duration::from_millis(50),
+            "recv returned before the sample was sent"
+        );
+        sender.join().expect("sender thread");
+    }
+
+    #[test]
+    fn recv_timeout_reports_timeout_and_leaves_the_channel_usable() {
+        let (tx, rx) = mpsc::channel::<Result<i32, String>>();
+        let started = std::time::Instant::now();
+        assert_eq!(
+            recv_timeout_from(&rx, std::time::Duration::from_millis(60)),
+            Recv::Timeout
+        );
+        assert!(
+            started.elapsed() >= std::time::Duration::from_millis(50),
+            "recv_timeout gave up before its timeout"
+        );
+        // A timeout is not a state change: the next result is still
+        // delivered to the next call.
+        tx.send(Ok(1)).expect("send after timeout");
+        assert_eq!(recv_from(&rx), Recv::Item(Ok(1)));
+        // A zero timeout checks without waiting.
+        assert_eq!(
+            recv_timeout_from(&rx, std::time::Duration::ZERO),
+            Recv::Timeout
+        );
+    }
+
+    #[test]
+    fn a_blocking_recv_drains_to_the_newest_queued_success() {
+        let (tx, rx) = mpsc::channel::<Result<i32, String>>();
+        for value in [1, 2, 3] {
+            tx.send(Ok(value)).expect("queue a success");
+        }
+        // Only the newest survives, exactly as `try_recv` has always
+        // behaved: a consumer that fell behind wants the latest value,
+        // never a backlog of stale ones.
+        assert_eq!(recv_from(&rx), Recv::Item(Ok(3)));
+        assert_eq!(try_recv_from(&rx), None);
+    }
+
+    #[test]
+    fn an_error_is_not_swallowed_by_a_later_success() {
+        let (tx, rx) = mpsc::channel::<Result<i32, String>>();
+        tx.send(Ok(1)).expect("queue a success");
+        tx.send(Err("boom".to_string())).expect("queue an error");
+        tx.send(Ok(2)).expect("queue a later success");
+        // The error is returned as soon as the drain reaches it; the
+        // success before it is discarded with the rest of the backlog.
+        assert_eq!(recv_from(&rx), Recv::Item(Err("boom".to_string())));
+        // The success after it was not consumed by that drain: it is
+        // what clears the consumer's error state on the next call.
+        assert_eq!(recv_from(&rx), Recv::Item(Ok(2)));
+    }
+
+    #[test]
+    fn disconnection_is_reported_only_once_the_queue_is_empty() {
+        let (tx, rx) = mpsc::channel::<Result<i32, String>>();
+        tx.send(Ok(1)).expect("queue a success");
+        tx.send(Ok(2)).expect("queue a newer success");
+        drop(tx);
+        // Buffered results come first, drained to the newest...
+        assert_eq!(recv_from(&rx), Recv::Item(Ok(2)));
+        // ...and only then the stop, on both blocking paths. A
+        // consumer that stops on `Disconnected` therefore never spins
+        // on a dead channel, and never loses the final sample either.
+        assert_eq!(recv_from(&rx), Recv::Disconnected);
+        assert_eq!(
+            recv_timeout_from(&rx, std::time::Duration::from_secs(5)),
+            Recv::Disconnected,
+            "a disconnected channel must not wait out the timeout"
+        );
+    }
+
+    #[test]
+    fn a_final_error_is_delivered_before_the_disconnection() {
+        // The worker's construction-failure path sends one error and
+        // then returns, so this is the exact shape a consumer sees
+        // when sampling can never start: the reason first, the stop
+        // second.
+        let (tx, rx) = mpsc::channel::<Result<i32, String>>();
+        tx.send(Err("Sampler::new failed: boom".to_string()))
+            .expect("queue the final error");
+        drop(tx);
+        assert_eq!(
+            recv_from(&rx),
+            Recv::Item(Err("Sampler::new failed: boom".to_string()))
+        );
+        assert_eq!(recv_from(&rx), Recv::Disconnected);
+    }
+
+    #[test]
+    fn try_recv_still_reports_a_dead_worker_as_the_stopped_error() {
+        // The tray latches on this exact string to retire its poll
+        // timer; the blocking paths distinguishing disconnection must
+        // not change what the non-blocking one returns.
+        let (tx, rx) = mpsc::channel::<Result<i32, String>>();
+        tx.send(Ok(1)).expect("queue a success");
+        drop(tx);
+        assert_eq!(try_recv_from(&rx), Some(Ok(1)));
+        assert_eq!(try_recv_from(&rx), Some(Err(SAMPLER_STOPPED.to_string())));
+        // And it keeps reporting it, call after call.
+        assert_eq!(try_recv_from(&rx), Some(Err(SAMPLER_STOPPED.to_string())));
     }
 
     #[test]
