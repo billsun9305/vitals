@@ -1,3 +1,5 @@
+<p align="center"><img src="resources/icon.png" width="128" alt="Vitals icon: a chip with an ECG trace across it"></p>
+
 # vitals
 
 [![CI](https://github.com/billsun9305/vitals/actions/workflows/ci.yml/badge.svg)](https://github.com/billsun9305/vitals/actions/workflows/ci.yml)
