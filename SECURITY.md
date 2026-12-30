@@ -31,7 +31,8 @@ you report:
   `github.com/billsun9305/vitals/releases/download/`, checks the tarball's
   SHA-256 against the release's `SHA256SUMS`, and — when the running copy
   carries a Developer ID signature — requires the new bundle to be validly
-  signed by the same Team ID before anything is replaced. A way to make an
+  signed by the same Team ID, for the `com.billsun.vitals` bundle
+  identifier, before anything is replaced. A way to make an
   installed, signed copy accept a bundle signed by anyone else is a
   vulnerability. A copy built from source is ad-hoc signed and has no Team
   ID, so it gets the hash check only, which proves the tarball is the one

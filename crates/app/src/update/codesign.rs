@@ -1,6 +1,6 @@
 //! Two questions for the Security framework: which Team ID signed the
 //! running bundle, and does a staged bundle carry a valid Developer ID
-//! signature from that same team.
+//! signature from that same team, for this bundle identifier.
 //!
 //! This is what makes an update authentic rather than merely intact. The
 //! SHA-256 in `SHA256SUMS` proves the tarball is the one the release
@@ -29,14 +29,36 @@ use objc2_security::{
 /// `kSecCSStrictValidate` applies the stricter, more literal validation
 /// rules, and `kSecCSCheckAllArchitectures` validates every architecture
 /// slice in a fat binary rather than just the running one.
+///
+/// Deliberately absent: `kSecCSEnforceRevocationChecks`. It would make
+/// the check fail closed when Apple's OCSP responder cannot be reached,
+/// so an Apple-side outage (or a network that let the download through
+/// but filters OCSP) would block a legitimate, hash-verified update.
+/// The default validation already consults revocation information when
+/// it can; enforcing it trades a narrow window — a certificate revoked
+/// after signing, with the revocation not yet cached locally — for a
+/// new way for updates to break. Not worth it for a menu bar app whose
+/// updates are also gated on the release hash.
 const VALIDITY_FLAGS: SecCSFlags =
     SecCSFlags(kSecCSCheckNestedCode | kSecCSStrictValidate | kSecCSCheckAllArchitectures);
 
-/// The designated requirement an update must satisfy: signed through
-/// Apple's Developer ID chain (`anchor apple generic`) by a leaf
-/// certificate whose organisational unit is this team.
+/// The bundle identifier an update must carry, matching
+/// `CFBundleIdentifier` in `resources/Info.plist`. Without this clause
+/// the requirement below accepts *any* app the same team has signed —
+/// another product of the same developer, swapped into the tarball,
+/// would pass and replace Vitals. The identifier is part of the signed
+/// code directory, so it cannot be edited after signing.
+pub const BUNDLE_IDENTIFIER: &str = "com.billsun.vitals";
+
+/// The designated requirement an update must satisfy: this bundle
+/// identifier, signed through Apple's Developer ID chain
+/// (`anchor apple generic`) by a leaf certificate whose organisational
+/// unit is this team.
 pub fn requirement_for(team_id: &str) -> String {
-    format!("anchor apple generic and certificate leaf[subject.OU] = \"{team_id}\"")
+    format!(
+        "identifier \"{BUNDLE_IDENTIFIER}\" and anchor apple generic \
+         and certificate leaf[subject.OU] = \"{team_id}\""
+    )
 }
 
 /// The Team ID in the running process's own code signature, or `None`
@@ -100,6 +122,13 @@ fn team_id_of(code: &SecStaticCode) -> Option<String> {
 /// `requirement_for(team_id)`? `Err` carries the reason, `OSStatus`
 /// included, for the failure alert.
 pub fn verify_team(bundle: &Path, team_id: &str) -> Result<(), String> {
+    // The team ID is interpolated into the requirement string below.
+    // It comes from the running bundle's own signature, so it should
+    // always be Apple's ten alphanumeric characters — but a value that
+    // is not must fail here rather than become requirement syntax.
+    if team_id.is_empty() || !team_id.chars().all(|c| c.is_ascii_alphanumeric()) {
+        return Err(format!("not a Team ID: {team_id:?}"));
+    }
     let url = CFURL::from_file_path(bundle)
         .ok_or_else(|| format!("not a file path: {}", bundle.display()))?;
 
@@ -160,8 +189,44 @@ mod tests {
     fn the_requirement_is_the_developer_id_designated_form() {
         assert_eq!(
             requirement_for("4WD8D5Y6NF"),
-            "anchor apple generic and certificate leaf[subject.OU] = \"4WD8D5Y6NF\""
+            "identifier \"com.billsun.vitals\" and anchor apple generic \
+             and certificate leaf[subject.OU] = \"4WD8D5Y6NF\""
         );
+    }
+
+    #[test]
+    fn the_bundle_identifier_matches_the_info_plist() {
+        // The requirement is only as good as this constant agreeing
+        // with what the release actually signs. `resources/Info.plist`
+        // is the source the bundle is built from; if the identifier
+        // ever changes there, this test is what notices the updater
+        // would start rejecting its own updates.
+        let plist = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../resources/Info.plist");
+        let text = std::fs::read_to_string(&plist).unwrap();
+        let after_key = text
+            .split("<key>CFBundleIdentifier</key>")
+            .nth(1)
+            .expect("Info.plist has no CFBundleIdentifier");
+        let identifier = after_key
+            .split("<string>")
+            .nth(1)
+            .and_then(|rest| rest.split("</string>").next())
+            .expect("CFBundleIdentifier has no string value")
+            .trim();
+        assert_eq!(identifier, BUNDLE_IDENTIFIER);
+    }
+
+    #[test]
+    fn a_team_id_that_is_not_alphanumeric_never_reaches_the_requirement() {
+        // Requirement-syntax injection through the interpolated team
+        // ID: refused before the bundle is even looked at, so the
+        // path here need not exist.
+        for team in ["", "4WD8D5Y6NF\" or identifier \"com.evil.app", "a b"] {
+            let err = verify_team(std::path::Path::new("/nonexistent/Vitals.app"), team)
+                .unwrap_err();
+            assert!(err.contains("not a Team ID"), "{team:?}: {err}");
+        }
     }
 
     #[test]
@@ -187,5 +252,16 @@ mod tests {
         let me = std::env::current_exe().unwrap();
         let err = verify_team(&me, "4WD8D5Y6NF").unwrap_err();
         assert!(err.contains("OSStatus"), "{err}");
+        // The failure is the validity check, not the requirement
+        // failing to compile — so the identifier clause is syntax the
+        // Security framework accepts, and it is the clause named in
+        // the refusal. A positive case (a Developer ID signature for
+        // this identifier and team) cannot be produced in CI, which
+        // has no certificate; that path is exercised by real releases.
+        assert!(
+            err.contains("identifier \"com.billsun.vitals\""),
+            "{err}"
+        );
+        assert!(!err.contains("could not compile"), "{err}");
     }
 }
