@@ -94,6 +94,12 @@ pub struct Source {
     pub api_latest: String,
     /// The prefix every accepted asset URL must start with.
     pub download_base: String,
+    /// The prefix every accepted release-page URL must start with: for
+    /// GitHub, `https://github.com/billsun9305/vitals/` and nothing else.
+    /// A release object is data from the network; its `html_url` is handed
+    /// to the browser on *View Release*, so it gets the same prefix
+    /// discipline as the asset URLs.
+    pub page_base: String,
 }
 
 impl Source {
@@ -101,6 +107,7 @@ impl Source {
         Source {
             api_latest: format!("https://api.github.com/repos/{REPO}/releases/latest"),
             download_base: format!("https://github.com/{REPO}/releases/download/"),
+            page_base: format!("https://github.com/{REPO}/"),
         }
     }
 
@@ -118,7 +125,46 @@ impl Source {
         Ok(Source {
             api_latest: format!("{url}releases/latest"),
             download_base: url.to_string(),
+            page_base: url.to_string(),
         })
+    }
+
+    /// Whether `url` is a page this source may send the browser to: the
+    /// repository root, or a path under it. The trailing slash in
+    /// `page_base` is load-bearing — it is what keeps a sibling repository
+    /// whose name merely extends ours (`vitals-evil`) out. Dot segments
+    /// are refused too: a browser would normalise
+    /// `…/vitals/../../elsewhere` out of the repository before fetching
+    /// it, so the prefix alone does not pin the path that is opened.
+    /// Whitespace, controls and backslashes are refused rather than
+    /// interpreted, since URL parsers disagree about them.
+    pub fn allows_page_url(&self, url: &str) -> bool {
+        if url.bytes().any(|b| b <= b' ' || b == 0x7f || b == b'\\') {
+            return false;
+        }
+        let rest = if url == self.page_base.trim_end_matches('/') {
+            ""
+        } else if let Some(rest) = url.strip_prefix(&self.page_base) {
+            rest
+        } else {
+            return false;
+        };
+        // Only the path is segment-checked; a query or fragment after it
+        // cannot move the page out of the repository.
+        let path = rest.split(['?', '#']).next().unwrap_or(rest);
+        !path.split('/').any(|segment| {
+            // `%2e` counts as a dot for dot-segment normalisation, so
+            // `.%2e` escapes exactly like `..` does.
+            let decoded = segment.to_ascii_lowercase().replace("%2e", ".");
+            decoded == "." || decoded == ".."
+        })
+    }
+
+    /// The release page for `version`, built from the prefix rather than
+    /// trusted from the network: what `parse_latest` falls back to when
+    /// `html_url` is missing or not a page this source allows.
+    pub fn release_page_url(&self, version: Version) -> String {
+        format!("{}releases/tag/v{version}", self.page_base)
     }
 }
 
@@ -147,7 +193,12 @@ pub fn archive_name(version: Version) -> String {
 /// requires each asset's `browser_download_url` to start with
 /// `source.download_base` and end with the asset's own name — a release
 /// object is data from the network, and the only URLs it may send us to
-/// are ones under our own prefix.
+/// are ones under our own prefix. The `html_url` gets the same treatment
+/// with `source.page_base`, except that a page URL outside the prefix is
+/// replaced with the canonical release page instead of rejecting the
+/// release: the assets are what install, and a wrong link must neither
+/// send the browser elsewhere nor block an otherwise valid update. The
+/// tray re-checks before opening regardless (see `open_page`).
 pub fn parse_latest(json: &[u8], source: &Source) -> Result<Release, UpdateError> {
     let v: serde_json::Value = serde_json::from_slice(json)
         .map_err(|e| UpdateError::BadRelease(format!("not JSON: {e}")))?;
@@ -172,8 +223,9 @@ pub fn parse_latest(json: &[u8], source: &Source) -> Result<Release, UpdateError
     let sums_url = asset_url(assets, SUMS_NAME, source)?;
     let page_url = v["html_url"]
         .as_str()
+        .filter(|url| source.allows_page_url(url))
         .map(str::to_string)
-        .unwrap_or_else(|| format!("https://github.com/{REPO}/releases/tag/v{version}"));
+        .unwrap_or_else(|| source.release_page_url(version));
     Ok(Release {
         version,
         notes: v["body"].as_str().unwrap_or("").to_string(),
@@ -182,6 +234,44 @@ pub fn parse_latest(json: &[u8], source: &Source) -> Result<Release, UpdateError
         sums_url,
         archive_name: name,
     })
+}
+
+/// Whether `parked` — a release found by an earlier check and only now
+/// being installed — is still what `latest` offers.
+///
+/// A check and an install can be days apart (the dot sits in the menu),
+/// and a release can be withdrawn in between: deleted, turned back into
+/// a draft, or stripped of its assets, usually because something is
+/// wrong with it. Installing it anyway would ship exactly the build the
+/// withdrawal was meant to stop, so the installer re-reads
+/// `releases/latest` and calls this before downloading and again before
+/// swapping. Anything but the same version served from the same asset
+/// URLs is a withdrawal: an older `latest` is the yank itself, a newer
+/// one supersedes the parked release, and the same version pointing at
+/// different asset URLs is a re-cut release the earlier check never saw.
+pub fn ensure_still_latest(parked: &Release, latest: &Release) -> Result<(), UpdateError> {
+    if latest.version < parked.version {
+        return Err(UpdateError::Withdrawn(format!(
+            "Vitals {} is no longer offered (the latest release is {}); it may have been withdrawn, so it was not installed",
+            parked.version, latest.version
+        )));
+    }
+    if latest.version > parked.version {
+        return Err(UpdateError::Withdrawn(format!(
+            "Vitals {} has been superseded by {}; the older release was not installed",
+            parked.version, latest.version
+        )));
+    }
+    if latest.archive_name != parked.archive_name
+        || latest.archive_url != parked.archive_url
+        || latest.sums_url != parked.sums_url
+    {
+        return Err(UpdateError::Withdrawn(format!(
+            "the assets of Vitals {} have changed since it was offered; it was not installed",
+            parked.version
+        )));
+    }
+    Ok(())
 }
 
 fn asset_url(
@@ -243,6 +333,12 @@ pub enum UpdateError {
     BadVersion(String),
     BadSource(String),
     BadRelease(String),
+    /// The release that was about to be installed is no longer the latest
+    /// one offered — withdrawn, superseded, or stripped of its assets
+    /// between the check that found it and the install. Kept distinct
+    /// from `BadRelease` so the tray can drop the stale offer and check
+    /// again instead of leaving a withdrawn version in the menu.
+    Withdrawn(String),
     Http(String),
     BadChecksum,
     BadSignature(String),
@@ -255,6 +351,7 @@ impl fmt::Display for UpdateError {
             UpdateError::BadVersion(s) => write!(f, "bad version {s}"),
             UpdateError::BadSource(s) => write!(f, "update source must be http://127.0.0.1:<port>/ or http://localhost:<port>/, not {s:?}"),
             UpdateError::BadRelease(s) => write!(f, "bad release: {s}"),
+            UpdateError::Withdrawn(s) => write!(f, "{s}"),
             UpdateError::Http(s) => write!(f, "{s}"),
             UpdateError::BadChecksum => write!(f, "the download's SHA-256 does not match SHA256SUMS"),
             UpdateError::BadSignature(s) => write!(f, "the update's code signature was rejected: {s}"),
@@ -491,6 +588,123 @@ abc  too-short.txt
             s.download_base,
             "https://github.com/billsun9305/vitals/releases/download/"
         );
+        assert_eq!(s.page_base, "https://github.com/billsun9305/vitals/");
+    }
+
+    #[test]
+    fn only_pages_inside_the_repository_may_be_opened() {
+        let s = Source::github();
+        for good in [
+            "https://github.com/billsun9305/vitals",
+            "https://github.com/billsun9305/vitals/",
+            "https://github.com/billsun9305/vitals/releases/tag/v0.2.0",
+            "https://github.com/billsun9305/vitals/releases",
+            "https://github.com/billsun9305/vitals/releases/tag/v0.2.0#notes",
+        ] {
+            assert!(s.allows_page_url(good), "{good:?} should be allowed");
+        }
+        for bad in [
+            // Another host, however the path is spelled.
+            "https://evil.example/billsun9305/vitals/releases/tag/v0.2.0",
+            "https://github.com.evil.example/billsun9305/vitals/releases",
+            // Userinfo: the real host is evil.example.
+            "https://github.com@evil.example/billsun9305/vitals/releases",
+            // A sibling repository whose name extends ours.
+            "https://github.com/billsun9305/vitals-evil/releases/tag/v0.2.0",
+            "https://github.com/billsun9305/other/releases/tag/v0.2.0",
+            "https://github.com/someone-else/vitals/releases/tag/v0.2.0",
+            // Not https, or not a web page at all.
+            "http://github.com/billsun9305/vitals/releases/tag/v0.2.0",
+            "file:///etc/passwd",
+            "javascript:alert(1)",
+            // Dot segments a browser would normalise out of the repo.
+            "https://github.com/billsun9305/vitals/../../evil",
+            "https://github.com/billsun9305/vitals/%2e%2e/%2e%2e/evil",
+            "https://github.com/billsun9305/vitals/.%2e/evil",
+            // Characters URL parsers disagree about.
+            "https://github.com/billsun9305/vitals\\@evil.example/",
+            "https://github.com/billsun9305/vitals/releases tag",
+            "",
+        ] {
+            assert!(!s.allows_page_url(bad), "{bad:?} should be refused");
+        }
+    }
+
+    #[test]
+    fn a_page_url_outside_the_repository_is_replaced_not_trusted() {
+        // Hostile `html_url`: the release still parses (its assets are
+        // fine), but the page it carries is the canonical one.
+        let hostile = latest_with(|v| {
+            v["html_url"] = "https://evil.example/phish".into();
+        });
+        let release = parse_latest(&hostile, &Source::github()).unwrap();
+        assert_eq!(
+            release.page_url,
+            "https://github.com/billsun9305/vitals/releases/tag/v0.2.0"
+        );
+        // Missing `html_url` falls back the same way.
+        let missing = latest_with(|v| {
+            v.as_object_mut().unwrap().remove("html_url");
+        });
+        let release = parse_latest(&missing, &Source::github()).unwrap();
+        assert_eq!(
+            release.page_url,
+            "https://github.com/billsun9305/vitals/releases/tag/v0.2.0"
+        );
+    }
+
+    #[test]
+    fn a_parked_release_must_still_be_the_latest_offered() {
+        let parked = parse_latest(LATEST.as_bytes(), &Source::github()).unwrap();
+        // The same release, re-read: installable.
+        assert_eq!(ensure_still_latest(&parked, &parked.clone()), Ok(()));
+
+        // Withdrawn: `latest` has fallen back to an older version.
+        let older = latest_with(|v| {
+            v["tag_name"] = "v0.1.9".into();
+            v["assets"][1]["name"] = "Vitals-0.1.9-arm64.tar.gz".into();
+            v["assets"][1]["browser_download_url"] =
+                "https://github.com/billsun9305/vitals/releases/download/v0.1.9/Vitals-0.1.9-arm64.tar.gz".into();
+            v["assets"][2]["browser_download_url"] =
+                "https://github.com/billsun9305/vitals/releases/download/v0.1.9/SHA256SUMS".into();
+        });
+        let older = parse_latest(&older, &Source::github()).unwrap();
+        assert!(matches!(
+            ensure_still_latest(&parked, &older),
+            Err(UpdateError::Withdrawn(_))
+        ));
+
+        // Superseded by a newer release.
+        let newer = latest_with(|v| {
+            v["tag_name"] = "v0.2.1".into();
+            v["assets"][1]["name"] = "Vitals-0.2.1-arm64.tar.gz".into();
+            v["assets"][1]["browser_download_url"] =
+                "https://github.com/billsun9305/vitals/releases/download/v0.2.1/Vitals-0.2.1-arm64.tar.gz".into();
+            v["assets"][2]["browser_download_url"] =
+                "https://github.com/billsun9305/vitals/releases/download/v0.2.1/SHA256SUMS".into();
+        });
+        let newer = parse_latest(&newer, &Source::github()).unwrap();
+        assert!(matches!(
+            ensure_still_latest(&parked, &newer),
+            Err(UpdateError::Withdrawn(_))
+        ));
+
+        // Same version, but the assets moved: a re-cut release.
+        let mut moved = parked.clone();
+        moved.archive_url =
+            "https://github.com/billsun9305/vitals/releases/download/v0.2.0-r2/Vitals-0.2.0-arm64.tar.gz"
+                .into();
+        assert!(matches!(
+            ensure_still_latest(&parked, &moved),
+            Err(UpdateError::Withdrawn(_))
+        ));
+        let mut moved_sums = parked.clone();
+        moved_sums.sums_url =
+            "https://github.com/billsun9305/vitals/releases/download/v0.2.0-r2/SHA256SUMS".into();
+        assert!(matches!(
+            ensure_still_latest(&parked, &moved_sums),
+            Err(UpdateError::Withdrawn(_))
+        ));
     }
 
     #[test]
@@ -498,6 +712,12 @@ abc  too-short.txt
         let s = Source::loopback("http://127.0.0.1:8000/").unwrap();
         assert_eq!(s.api_latest, "http://127.0.0.1:8000/releases/latest");
         assert_eq!(s.download_base, "http://127.0.0.1:8000/");
+        assert_eq!(s.page_base, "http://127.0.0.1:8000/");
+        // The manual end-to-end source may open its own pages, and only
+        // its own: the same prefix rule, with the loopback base.
+        assert!(s.allows_page_url("http://127.0.0.1:8000/releases/tag/v0.2.0"));
+        assert!(!s.allows_page_url("https://github.com/billsun9305/vitals/releases"));
+        assert!(!s.allows_page_url("http://127.0.0.1:9000/releases/tag/v0.2.0"));
         assert!(Source::loopback("http://localhost:9/").is_ok());
         for bad in [
             "https://127.0.0.1:8000/",
