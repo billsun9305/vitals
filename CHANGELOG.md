@@ -25,6 +25,13 @@ uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   for days. Clamping (not rejecting) matches the existing floor,
   and `sample_ms` reports the window actually measured.
 
+- **CI and release builds now run on Node 26** — the dashboard is built
+  with the current Active LTS (Node 22 is in Maintenance and reaches
+  end-of-life in April 2027), and `@types/node` moves to 26 with it so
+  the types the dashboard compiles against describe the runtime that
+  builds it. Nothing in the shipped app changes: Node is a build-time
+  tool here, and building from source still works on Node 22 or newer.
+
 ### Fixed
 
 - **Non-finite readings can no longer serialize as `null`** — JSON
