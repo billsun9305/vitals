@@ -201,8 +201,8 @@ mod tests {
         // is the source the bundle is built from; if the identifier
         // ever changes there, this test is what notices the updater
         // would start rejecting its own updates.
-        let plist = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../../resources/Info.plist");
+        let plist =
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../resources/Info.plist");
         let text = std::fs::read_to_string(&plist).unwrap();
         let after_key = text
             .split("<key>CFBundleIdentifier</key>")
@@ -223,8 +223,8 @@ mod tests {
         // ID: refused before the bundle is even looked at, so the
         // path here need not exist.
         for team in ["", "4WD8D5Y6NF\" or identifier \"com.evil.app", "a b"] {
-            let err = verify_team(std::path::Path::new("/nonexistent/Vitals.app"), team)
-                .unwrap_err();
+            let err =
+                verify_team(std::path::Path::new("/nonexistent/Vitals.app"), team).unwrap_err();
             assert!(err.contains("not a Team ID"), "{team:?}: {err}");
         }
     }
@@ -258,10 +258,7 @@ mod tests {
         // the refusal. A positive case (a Developer ID signature for
         // this identifier and team) cannot be produced in CI, which
         // has no certificate; that path is exercised by real releases.
-        assert!(
-            err.contains("identifier \"com.billsun.vitals\""),
-            "{err}"
-        );
+        assert!(err.contains("identifier \"com.billsun.vitals\""), "{err}");
         assert!(!err.contains("could not compile"), "{err}");
     }
 }
