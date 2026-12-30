@@ -199,6 +199,20 @@ thread wakes every 250ms regardless, so a parked, idle server still costs
 about 0.01s per 60s. That is 0.017%, far below anything that matters, but it
 is not zero, and it is the one loop in the product that never parks.
 
+**Update (unreleased): that wakeup is removed, not yet re-measured.** The
+cache thread no longer polls on a 250ms timer. It blocks on the sampler
+channel, with a timeout only at the park deadline (10s after the last
+accepted request); once parked it blocks with no timeout at all, and the
+next accepted request unparks the sampler directly, so the sample that
+produces is what wakes it. The 250ms wakeup — and with it the ~0.017%
+above — is therefore expected to be eliminated. That is an expectation
+from the mechanism, not a measurement: it has not yet been re-measured
+on hardware, so no new idle figure is claimed here, and the 0.017%
+remains the last measured value for the pre-change build. It also does
+not by itself explain or settle the ~0.31% Icon-mode idle reading at the
+end of this file, whose contributing factors were never separated; only
+the clean re-measurement described there can say what idle costs now.
+
 ## Idle cost depends on how busy the machine is
 
 The same installed binary, measured twice:

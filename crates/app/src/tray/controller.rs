@@ -42,7 +42,7 @@ use std::cell::{Cell, RefCell};
 use std::sync::Arc;
 use vitals_core::cadence::{interval_for, Cadence, TrayState};
 use vitals_core::host::{load_avg, uptime_s};
-use vitals_core::sample::{spawn_sampler, Sample, SamplerHandle};
+use vitals_core::sample::{spawn_sampler, Sample, SamplerHandle, SAMPLER_STOPPED};
 use vitals_core::schema::{build_snapshot, now_rfc3339, Snapshot, SnapshotInputs};
 use vitals_core::sysctl::mem_pressure_level;
 use vitals_core::thermal::{low_power_mode, on_battery, thermal_state};
@@ -64,12 +64,6 @@ const NS_VARIABLE_STATUS_ITEM_LENGTH: f64 = -1.0;
 /// once a second (`cadence::SAMPLE_WINDOW_MS`), so polling faster only burns
 /// wakeups.
 const MIN_POLL_MS: u32 = 1_000;
-
-/// The exact string `vitals_core::sample::SamplerHandle::try_recv` returns
-/// once the worker thread is gone. It is the only error that never clears,
-/// so it — and only it — retires the poll timer. Any other error is
-/// transient: the worker keeps looping and the next sample will clear it.
-const SAMPLER_STOPPED: &str = "sampler thread stopped";
 
 pub struct Ivars {
     pub(super) status_item: Retained<NSStatusItem>,
