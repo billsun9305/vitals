@@ -158,9 +158,10 @@ $ vitals snapshot --human
 cpu 82.5%  gpu 0.0%  mem 27337/32768 MB  swap 15977 MB  20.40 W  73.8°C
 ```
 
-`--interval <ms>` changes the sampling window (default `200`); it is the
-window `macmon` integrates CPU/GPU/power residency over, so a longer
-window smooths a spiky workload at the cost of a slower response.
+`--interval <ms>` changes the sampling window (default `200`, clamped
+to 20–60000); it is the window `macmon` integrates CPU/GPU/power
+residency over, so a longer window smooths a spiky workload at the
+cost of a slower response.
 
 The `cores` array on this machine (an M1 Pro) has 2 E-cores then 8 P-cores,
 concatenated with a dense `id`; `cpu_pct` is utilization (active-residency
@@ -291,8 +292,9 @@ readable — the real output has the full array on every line, same shape
 as the `snapshot` example.) Each object is a full `snapshot` — note
 `sample_ms` here is `2000`, matching `-i 2`: `watch`'s window is the whole
 inter-sample interval, unlike the fixed 200ms window `snapshot` and `top`
-use by default. `-i` sets both the interval and the sampling window; `-n`
-stops after that many samples (`0`, the default, means run forever).
+use by default. `-i` sets both the interval and the sampling window
+(clamped to 1–3600 seconds); `-n` stops after that many samples
+(`0`, the default, means run forever).
 
 Because it's flushed per line, a consumer that reads one line and closes
 the pipe gets a clean exit. Verified on this machine:
@@ -309,7 +311,9 @@ $ vitals watch | head -1 > /dev/null; echo $?
   `temp_cpu_c`), never in a separate field.
 - `schema_version` is on every response. `null` never appears — an absent
   optional field (like a fan's `max_rpm`, or a process's `app`) is simply
-  omitted from the object, not present with a null value.
+  omitted from the object, not present with a null value, and a
+  non-finite reading (NaN/infinity from a sensor or a delta) reads as
+  `0`, never as `null`.
 - `cpu_pct` means two different things depending on the verb: system-wide
   utilization in `snapshot`, per-process in `top`. Don't compare them
   directly.

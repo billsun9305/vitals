@@ -14,7 +14,9 @@
 //! asked, not about when the process last sampled.
 
 use serde::{Deserialize, Serialize};
+use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 /// Older than this and the observation is not usable as a trend baseline.
 pub const MAX_AGE_S: u64 = 900;
@@ -61,15 +63,84 @@ pub fn load_from(p: &Path, now_s: u64) -> Option<Observation> {
     Some(obs)
 }
 
-/// Write via a sibling temp file and `rename`, so a reader never sees a
-/// half-written document.
+/// A sibling temp path no other writer will pick.
+///
+/// The name carries the pid, a per-process sequence number and a
+/// nanosecond stamp, and `store_to` additionally opens it with
+/// `create_new`, retrying on collision — so uniqueness does not rest
+/// on any one of those being unrepeatable. The old fixed
+/// `last.json.tmp` was shared by every concurrent `vitals pressure`:
+/// two writers interleaved into one file, and whichever renamed second
+/// either published the other's half-written bytes or failed outright
+/// because the first rename had already taken the file away.
+fn sibling_tmp_path(p: &Path) -> PathBuf {
+    static SEQ: AtomicU64 = AtomicU64::new(0);
+    let seq = SEQ.fetch_add(1, Ordering::Relaxed);
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let name = p
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "last.json".to_string());
+    let tmp_name = format!("{name}.{}.{seq}.{nanos}.tmp", std::process::id());
+    match p.parent() {
+        Some(dir) if !dir.as_os_str().is_empty() => dir.join(tmp_name),
+        _ => PathBuf::from(tmp_name),
+    }
+}
+
+/// Write via a unique sibling temp file and `rename`, so a reader never
+/// sees a half-written document and concurrent writers never share —
+/// or rename away — each other's temp file. The rename is still the
+/// only publication step, so the last writer to finish wins whole.
 pub fn store_to(p: &Path, obs: &Observation) -> std::io::Result<()> {
     if let Some(dir) = p.parent() {
-        std::fs::create_dir_all(dir)?;
+        if !dir.as_os_str().is_empty() {
+            std::fs::create_dir_all(dir)?;
+        }
     }
-    let tmp = p.with_extension("json.tmp");
-    std::fs::write(&tmp, serde_json::to_vec(obs)?)?;
-    std::fs::rename(&tmp, p)
+    let bytes = serde_json::to_vec(obs)?;
+    // Bounded retries: a collision means the name was taken (a stale
+    // temp from a crashed writer with a recycled pid, say), and the
+    // next sequence number is a fresh name. Giving up after a few
+    // tries beats spinning if something is systematically in the way.
+    let mut last_err = None;
+    for _ in 0..16 {
+        let tmp = sibling_tmp_path(p);
+        let mut file = match std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp)
+        {
+            Ok(f) => f,
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                last_err = Some(e);
+                continue;
+            }
+            Err(e) => return Err(e),
+        };
+        let written = file.write_all(&bytes).and_then(|()| file.flush());
+        drop(file);
+        if let Err(e) = written {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(e);
+        }
+        return match std::fs::rename(&tmp, p) {
+            Ok(()) => Ok(()),
+            Err(e) => {
+                let _ = std::fs::remove_file(&tmp);
+                Err(e)
+            }
+        };
+    }
+    Err(last_err.unwrap_or_else(|| {
+        std::io::Error::new(
+            std::io::ErrorKind::AlreadyExists,
+            "could not allocate a unique history temp file",
+        )
+    }))
 }
 
 pub fn load(now_s: u64) -> Option<Observation> {
@@ -152,11 +223,76 @@ mod tests {
 
     #[test]
     fn store_replaces_atomically_leaving_no_tmp_file() {
-        let p = temp_path("atomic");
+        // Own directory, so the no-leftover scan below cannot see
+        // another test's temp files.
+        let dir =
+            std::env::temp_dir().join(format!("vitals-test-{}-atomic-dir", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let p = dir.join("last.json");
         store_to(&p, &obs(1_000_000, 1)).unwrap();
         store_to(&p, &obs(1_000_001, 2)).unwrap();
         assert_eq!(load_from(&p, 1_000_002).unwrap().swap_used_mb, 2);
-        assert!(!p.with_extension("json.tmp").exists());
-        std::fs::remove_file(&p).unwrap();
+        let leftovers: Vec<_> = std::fs::read_dir(&dir)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .filter(|name| name.ends_with(".tmp"))
+            .collect();
+        assert!(
+            leftovers.is_empty(),
+            "temp files left behind: {leftovers:?}"
+        );
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn sibling_tmp_paths_are_unique_per_call() {
+        let p = temp_path("unique");
+        let a = sibling_tmp_path(&p);
+        let b = sibling_tmp_path(&p);
+        assert_ne!(a, b);
+        assert_eq!(
+            a.parent(),
+            p.parent(),
+            "temp must stay a sibling for rename"
+        );
+        assert!(
+            a.file_name()
+                .unwrap()
+                .to_string_lossy()
+                .contains(&std::process::id().to_string()),
+            "temp name should carry the pid: {a:?}"
+        );
+    }
+
+    #[test]
+    fn concurrent_stores_never_clobber_each_other() {
+        // The shared-temp race: many writers, one destination. Every
+        // store must succeed (nobody's temp is renamed out from under
+        // them), the published file must be one writer's whole
+        // observation, and no temp files may survive.
+        let dir =
+            std::env::temp_dir().join(format!("vitals-test-{}-concurrent-dir", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let p = dir.join("last.json");
+        let writers: Vec<_> = (0..16u64)
+            .map(|i| {
+                let p = p.clone();
+                std::thread::spawn(move || store_to(&p, &obs(1_000_000, i)))
+            })
+            .collect();
+        for w in writers {
+            w.join().unwrap().expect("concurrent store should succeed");
+        }
+        let got = load_from(&p, 1_000_010).expect("published file should parse whole");
+        assert!(got.swap_used_mb < 16, "got a torn observation: {got:?}");
+        let names: Vec<_> = std::fs::read_dir(&dir)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(names, vec!["last.json".to_string()]);
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }
