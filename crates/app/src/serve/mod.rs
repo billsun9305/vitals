@@ -591,7 +591,13 @@ pub fn run(port: u16, open_browser: bool) -> Result<(), String> {
     // the request loop unparks the sampler directly, and the sample
     // that produces is what wakes this thread.
     std::thread::spawn(move || loop {
-        let outcome = match cache_wait(*bg.last_request.lock().unwrap(), Instant::now()) {
+        // Read `last_request` into a value first: a lock guard created
+        // in the match scrutinee would live for the whole match,
+        // holding the mutex across the blocking receive below and
+        // deadlocking the request loop out of updating `last_request`
+        // (and out of answering anything at all).
+        let last_request = *bg.last_request.lock().unwrap();
+        let outcome = match cache_wait(last_request, Instant::now()) {
             CacheWait::For(timeout) => handle.recv_timeout(timeout),
             CacheWait::Indefinite => {
                 // Park the sampler when nobody has asked for
@@ -612,10 +618,8 @@ pub fn run(port: u16, open_browser: bool) -> Result<(), String> {
                 // it itself). Without the re-check that interleaving
                 // would park the sampler under a live dashboard until
                 // its next poll happened to unpark it again.
-                if matches!(
-                    cache_wait(*bg.last_request.lock().unwrap(), Instant::now()),
-                    CacheWait::For(_)
-                ) {
+                let last_request = *bg.last_request.lock().unwrap();
+                if matches!(cache_wait(last_request, Instant::now()), CacheWait::For(_)) {
                     if cache_cadence.is_parked() {
                         cache_cadence.unpark();
                     }
