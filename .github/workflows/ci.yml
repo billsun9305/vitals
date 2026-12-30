@@ -31,6 +31,7 @@ jobs:
         run: |
           npm ci
           npm run lint
+          npm run test
           npm run build
 
       # rust-toolchain.toml selects stable + the arm64 target; rustup honours it.
