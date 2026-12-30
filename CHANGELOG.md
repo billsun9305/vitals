@@ -6,6 +6,15 @@ uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Changed
+
+- **Building from source now needs Rust 1.95** — the workspace
+  `rust-version` floor rises from 1.82 to 1.95. The old floor was already
+  untrue: macmon 0.13 needs Rust 1.85 and sysinfo 0.40 needs 1.95, so no
+  1.82 toolchain could build the current dependency set. The released
+  binary is unaffected. Raising the floor also unblocks the sha2 0.11 and
+  libproc 0.15 upgrades that Dependabot was told to ignore.
+
 ## [0.2.0] - 2026-12-29
 
 ### Added
