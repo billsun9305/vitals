@@ -9,7 +9,7 @@
      docs/budget.md asks for. For anything visual, a screenshot or the
      render_panel PNGs. -->
 
-- [ ] `make fmt` · `make lint` · `make test` are clean
+- [ ] `make fmt` · `make lint` · `make test` are clean (plus `npm run lint` · `npm run test` in `dashboard/` if it changed)
 - [ ] `docs/agents.md` updated if JSON output changed (and `schema_version` bumped)
 - [ ] `docs/budget.md` updated if a measured number moved
 - [ ] `CHANGELOG.md` has an entry under *Unreleased*

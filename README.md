@@ -499,7 +499,10 @@ writes `dashboard/dist`, which `cargo build` embeds into the binary via
 `include_dir!` — rebuild the binary after rebuilding the page. For
 iteration, `npm run dev` serves the source with hot reload and proxies
 `/api/*` to `127.0.0.1:9876`, so it works against any running `vitals
-serve`, including the one inside the tray. `npm run lint` is oxlint.
+serve`, including the one inside the tray. `npm run lint` is oxlint and
+`npm run test` is the vitest suite (the API error contract and component
+tests); `make test` runs only the Rust suite, so a dashboard change
+needs both.
 
 ## Contributing
 

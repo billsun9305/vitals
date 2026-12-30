@@ -46,6 +46,7 @@ The dashboard is embedded into the binary at build time:
 cd dashboard
 npm ci
 npm run lint     # oxlint
+npm run test     # vitest: API error contract and component tests
 npm run build    # writes dashboard/dist, which `cargo build` picks up
 ```
 
@@ -54,6 +55,15 @@ so after changing anything under `dashboard/src`, run `npm run build`
 its own. For iterating on the page, `npm run dev` serves the source with
 hot reload and proxies `/api/*` to whatever `vitals serve` is on port 9876
 (the menu bar app's own server counts).
+
+`make test` is the Rust suite only; it does not run the dashboard's
+vitest suite, so a dashboard change needs `npm run test` in `dashboard/`
+as well (CI runs both). Two further Rust tests guard the idle budget
+directly — the park cost and the sampler cadence — and are `#[ignore]`d
+because each spends ~16s of wall clock doing nothing on purpose.
+`make test-perf` runs them; do that before changing anything in
+`cadence.rs` or the sampler worker, and put the numbers in the PR (see
+rule 1 below).
 
 To look at the menu bar dropdown without opening a menu — both themes, the
 empty state, the error state — `cargo run --release --example render_panel
@@ -175,7 +185,7 @@ tagging a release that changes either:
 - Keep a pull request to one change. Split a refactor from the behaviour
   change it enables.
 - CI (`.github/workflows/ci.yml`) runs fmt, clippy, the test suite, the
-  dashboard lint and build, and the bundle script on an Apple Silicon
+  dashboard lint, test and build, and the bundle script on an Apple Silicon
   runner. It has to be green.
 - A tag `vX.Y.Z` runs `.github/workflows/release.yml`, which publishes
   a GitHub Release; cut one with `scripts/release.sh`, never by hand.
@@ -184,9 +194,12 @@ tagging a release that changes either:
 
 ## Reporting bugs
 
-Use the bug report template. The most useful thing you can attach is the
-output of `vitals snapshot` — it carries the chip, the core layout and the
-macOS-visible state the bug happened under.
+Use the bug report template — it asks for the vitals version, macOS
+version, chip, reproduction steps, and expected versus actual behaviour
+separately, because each of those has turned out to matter. The most
+useful thing you can attach is the output of `vitals snapshot` — it
+carries the chip, the core layout and the macOS-visible state the bug
+happened under.
 
 ## Security
 

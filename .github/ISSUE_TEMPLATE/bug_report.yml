@@ -2,19 +2,6 @@ name: Bug report
 description: Something vitals does is wrong.
 labels: [bug]
 body:
-  - type: textarea
-    id: what
-    attributes:
-      label: What happened
-      description: What you did, what you expected, and what you got instead.
-    validations:
-      required: true
-  - type: textarea
-    id: snapshot
-    attributes:
-      label: "`vitals snapshot` output"
-      description: Paste it whole — it carries the chip, core layout and thermal state the bug happened under.
-      render: json
   - type: input
     id: version
     attributes:
@@ -25,8 +12,15 @@ body:
   - type: input
     id: macos
     attributes:
-      label: macOS version and chip
-      placeholder: "`sw_vers -productVersion` and `sysctl -n machdep.cpu.brand_string`"
+      label: macOS version
+      placeholder: "`sw_vers -productVersion`"
+    validations:
+      required: true
+  - type: input
+    id: chip
+    attributes:
+      label: Chip
+      placeholder: "`sysctl -n machdep.cpu.brand_string`"
     validations:
       required: true
   - type: dropdown
@@ -41,3 +35,29 @@ body:
         - Install / LaunchAgent
     validations:
       required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to reproduce
+      description: The exact commands or clicks, from a fresh start if you can.
+    validations:
+      required: true
+  - type: textarea
+    id: expected
+    attributes:
+      label: Expected behaviour
+    validations:
+      required: true
+  - type: textarea
+    id: actual
+    attributes:
+      label: Actual behaviour
+      description: What happened instead, including any error text verbatim.
+    validations:
+      required: true
+  - type: textarea
+    id: snapshot
+    attributes:
+      label: "`vitals snapshot` output"
+      description: Paste it whole if you can — it carries the chip, core layout and thermal state the bug happened under.
+      render: json

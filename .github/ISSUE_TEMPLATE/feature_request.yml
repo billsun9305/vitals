@@ -19,3 +19,8 @@ body:
     attributes:
       label: Idle cost
       description: vitals promises to do nothing while nobody is looking (see docs/budget.md). If the feature needs a timer, socket or thread while idle, say how it stays inside that promise.
+  - type: textarea
+    id: alternatives
+    attributes:
+      label: Alternatives considered
+      description: What you do today instead, and why it falls short.
