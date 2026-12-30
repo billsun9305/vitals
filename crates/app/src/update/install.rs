@@ -55,16 +55,23 @@ const MAX_UNPACKED_BYTES: u64 = 500 * 1024 * 1024;
 /// a future that ships resources, not for an inode flood.
 const MAX_ARCHIVE_ENTRIES: usize = 10_000;
 
+/// One entry: the largest file in the bundle is the ~1.4 MB binary, so
+/// 256 MiB is two orders of magnitude of growth, while still refusing
+/// a single entry that tries to spend half the total budget at once.
+const MAX_ENTRY_BYTES: u64 = 256 * 1024 * 1024;
+
 /// The unpack ceilings, as a value so tests can inject small ones
 /// instead of building a 500 MB archive to prove the bound.
 #[derive(Clone, Copy)]
 struct UnpackLimits {
     max_total_bytes: u64,
+    max_entry_bytes: u64,
     max_entries: usize,
 }
 
 const UNPACK_LIMITS: UnpackLimits = UnpackLimits {
     max_total_bytes: MAX_UNPACKED_BYTES,
+    max_entry_bytes: MAX_ENTRY_BYTES,
     max_entries: MAX_ARCHIVE_ENTRIES,
 };
 
@@ -303,14 +310,24 @@ fn unpack(archive: &Path, into: &Path) -> Result<(), UpdateError> {
 /// file in the private staging directory) could not write past the
 /// bound. On any refusal the caller drops `Staged`, which removes the
 /// staging directory and whatever partial unpack it holds.
+///
+/// Path safety is checked explicitly in the listing pass
+/// ([`validate_entry`]) rather than left to the tar crate's defaults:
+/// no absolute paths, no `..`, no entry outside `Vitals.app`, no
+/// device/fifo/sparse entries, and link targets that stay inside the
+/// bundle. The crate's own escape check in `unpack_in` remains as a
+/// second line of defence, and the unpack pass re-validates each
+/// entry before writing it.
 fn unpack_with_limits(
     archive: &Path,
     into: &Path,
     limits: UnpackLimits,
 ) -> Result<(), UpdateError> {
-    let mut top = BTreeSet::new();
     let mut entries = 0usize;
     let mut total_bytes = 0u64;
+    let mut paths: Vec<PathBuf> = Vec::new();
+    let mut symlinks: BTreeSet<PathBuf> = BTreeSet::new();
+    let mut regular_files: BTreeSet<PathBuf> = BTreeSet::new();
     let mut listing = tar::Archive::new(flate2::read::GzDecoder::new(File::open(archive)?));
     for entry in listing.entries()? {
         let entry = entry?;
@@ -319,6 +336,14 @@ fn unpack_with_limits(
             return Err(UpdateError::BadRelease(format!(
                 "archive has more than {} entries",
                 limits.max_entries
+            )));
+        }
+        if entry.size() > limits.max_entry_bytes {
+            return Err(UpdateError::BadRelease(format!(
+                "archive entry {} is {} bytes, more than the {} byte limit",
+                entry.path()?.display(),
+                entry.size(),
+                limits.max_entry_bytes
             )));
         }
         total_bytes = total_bytes
@@ -330,33 +355,81 @@ fn unpack_with_limits(
                 limits.max_total_bytes
             )));
         }
-        let path = entry.path()?;
-        let first = path
-            .components()
-            .find_map(|c| match c {
-                std::path::Component::Normal(name) => Some(name.to_string_lossy().into_owned()),
-                _ => None,
-            })
-            .ok_or_else(|| {
-                UpdateError::BadRelease(format!("archive entry with no name: {}", path.display()))
-            })?;
-        top.insert(first);
+        let path = validate_entry(&entry)?;
+        match entry.header().entry_type() {
+            tar::EntryType::Regular => {
+                regular_files.insert(path.clone());
+            }
+            tar::EntryType::Symlink => {
+                symlinks.insert(path.clone());
+            }
+            tar::EntryType::Link => {
+                // `validate_entry` checked the target's shape; the
+                // target must also be a regular file already seen, so
+                // a hardlink cannot point at a path the archive never
+                // wrote (which the unpack pass would resolve against
+                // whatever is on disk).
+                let target = entry
+                    .link_name()?
+                    .ok_or_else(|| bad_entry(&path, "hardlink with no target"))?;
+                let target = normalized_entry_path(&target)?;
+                if !regular_files.contains(&target) {
+                    return Err(bad_entry(
+                        &path,
+                        &format!(
+                            "hardlink target {} is not an earlier regular file in the archive",
+                            target.display()
+                        ),
+                    ));
+                }
+            }
+            _ => {}
+        }
+        paths.push(path);
     }
-    if top.len() != 1 || !top.contains(BUNDLE_NAME) {
-        return Err(UpdateError::BadRelease(format!(
-            "archive top level is {top:?}, expected exactly [{BUNDLE_NAME:?}]"
-        )));
+    if paths.is_empty() {
+        return Err(UpdateError::BadRelease(
+            "archive is empty, expected exactly [\"Vitals.app\"]".to_string(),
+        ));
+    }
+    // No entry may be written *through* a symlink the archive itself
+    // plants: `Vitals.app/link -> <inside>` is legitimate on its own,
+    // but a later `Vitals.app/link/evil` would be written wherever the
+    // link resolves. A real bundle stores files under the real
+    // directory and links to it, never the other way round.
+    for path in &paths {
+        if let Some(link) = symlinks
+            .iter()
+            .find(|link| path != *link && path.starts_with(link))
+        {
+            return Err(bad_entry(
+                path,
+                &format!(
+                    "entry is written through archive symlink {}",
+                    link.display()
+                ),
+            ));
+        }
     }
 
     let mut archive = tar::Archive::new(flate2::read::GzDecoder::new(File::open(archive)?));
-    // Nothing in the fresh staging directory may be replaced, and the crate
-    // rejects entries that would escape `into`. Extended attributes are not
-    // unpacked (the default), so no quarantine flag arrives with the bytes;
-    // modes are applied masked to 0o777, so executable bits do.
+    // Nothing in the fresh staging directory may be replaced.
+    // Extended attributes are not unpacked (the default), so no
+    // quarantine flag arrives with the bytes; modes are applied
+    // masked to 0o777, so executable bits do.
     archive.set_overwrite(false);
     let mut written = 0u64;
     for entry in archive.entries()? {
         let mut entry = entry?;
+        validate_entry(&entry)?;
+        if entry.size() > limits.max_entry_bytes {
+            return Err(UpdateError::BadRelease(format!(
+                "archive entry {} is {} bytes, more than the {} byte limit",
+                entry.path()?.display(),
+                entry.size(),
+                limits.max_entry_bytes
+            )));
+        }
         written = written
             .checked_add(entry.size())
             .ok_or_else(|| UpdateError::BadRelease("archive entry sizes overflow".to_string()))?;
@@ -372,6 +445,128 @@ fn unpack_with_limits(
                 entry.path()?.display()
             )));
         }
+    }
+    Ok(())
+}
+
+fn bad_entry(path: &Path, reason: &str) -> UpdateError {
+    UpdateError::BadRelease(format!("archive entry {}: {reason}", path.display()))
+}
+
+/// An entry path reduced to its normal components, or refused:
+/// absolute paths and `..` are traversal, and the first component
+/// must be the bundle. `.` components are dropped (`./Vitals.app/…`
+/// is how some tar writers spell the same archive).
+fn normalized_entry_path(path: &Path) -> Result<PathBuf, UpdateError> {
+    let mut normalized = PathBuf::new();
+    for component in path.components() {
+        match component {
+            std::path::Component::Normal(name) => normalized.push(name),
+            std::path::Component::CurDir => {}
+            std::path::Component::ParentDir => {
+                return Err(bad_entry(path, "path contains `..`"));
+            }
+            std::path::Component::RootDir | std::path::Component::Prefix(_) => {
+                return Err(bad_entry(path, "path is absolute"));
+            }
+        }
+    }
+    if normalized.as_os_str().is_empty() {
+        return Err(bad_entry(path, "entry with no name"));
+    }
+    if normalized.components().next()
+        != Some(std::path::Component::Normal(std::ffi::OsStr::new(
+            BUNDLE_NAME,
+        )))
+    {
+        return Err(bad_entry(path, &format!("entry is outside {BUNDLE_NAME}")));
+    }
+    Ok(normalized)
+}
+
+/// The shape checks every entry must pass before anything is
+/// written, returning its normalized path. Only regular files,
+/// directories and links belong in an app bundle; a device, fifo or
+/// sparse entry is refused rather than interpreted. Link targets
+/// must stay inside the bundle: a symlink's target is resolved
+/// lexically against the link's directory (a legitimate bundle
+/// symlink — `Contents/Frameworks/X.framework/Versions/Current -> A`
+/// — resolves inside), and a hardlink's target is an archive member
+/// name, held to the same path rules as an entry.
+fn validate_entry<R: Read>(entry: &tar::Entry<'_, R>) -> Result<PathBuf, UpdateError> {
+    let path = normalized_entry_path(&entry.path()?)?;
+    match entry.header().entry_type() {
+        tar::EntryType::Regular | tar::EntryType::Directory => {}
+        tar::EntryType::Symlink => {
+            let target = entry
+                .link_name()?
+                .ok_or_else(|| bad_entry(&path, "symlink with no target"))?;
+            validate_symlink_target(&path, &target)?;
+        }
+        tar::EntryType::Link => {
+            let target = entry
+                .link_name()?
+                .ok_or_else(|| bad_entry(&path, "hardlink with no target"))?;
+            normalized_entry_path(&target).map_err(|_| {
+                bad_entry(
+                    &path,
+                    &format!("hardlink target {} escapes the bundle", target.display()),
+                )
+            })?;
+        }
+        other => {
+            return Err(bad_entry(
+                &path,
+                &format!("unsupported entry type {other:?}"),
+            ));
+        }
+    }
+    Ok(path)
+}
+
+/// Resolve `target` lexically from `link`'s directory. Every `..`
+/// must have a component to pop, the target must not be absolute,
+/// and where it lands must be inside `Vitals.app` — not merely
+/// inside the staging directory, so `Vitals.app/link -> ../outside`
+/// is refused even though the staging directory would contain it.
+fn validate_symlink_target(link: &Path, target: &Path) -> Result<(), UpdateError> {
+    let mut resolved: Vec<std::ffi::OsString> = link
+        .parent()
+        .map(|parent| {
+            parent
+                .components()
+                .filter_map(|c| match c {
+                    std::path::Component::Normal(name) => Some(name.to_os_string()),
+                    _ => None,
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    for component in target.components() {
+        match component {
+            std::path::Component::Normal(name) => resolved.push(name.to_os_string()),
+            std::path::Component::CurDir => {}
+            std::path::Component::ParentDir => {
+                if resolved.pop().is_none() {
+                    return Err(bad_entry(
+                        link,
+                        &format!("symlink target {} escapes the bundle", target.display()),
+                    ));
+                }
+            }
+            std::path::Component::RootDir | std::path::Component::Prefix(_) => {
+                return Err(bad_entry(
+                    link,
+                    &format!("symlink target {} is absolute", target.display()),
+                ));
+            }
+        }
+    }
+    if resolved.first().map(|first| first.as_os_str()) != Some(std::ffi::OsStr::new(BUNDLE_NAME)) {
+        return Err(bad_entry(
+            link,
+            &format!("symlink target {} escapes the bundle", target.display()),
+        ));
     }
     Ok(())
 }
@@ -413,42 +608,100 @@ fn bundle_version(app: &Path) -> Result<Version, UpdateError> {
 mod tests {
     use super::*;
 
-    /// A gzipped tar of `entries` (path, contents), written to a file in
-    /// `dir`. Small limits are injected by the tests, so no fixture here
-    /// is anywhere near the production ceilings.
+    /// Small limits, injected so no fixture here is anywhere near the
+    /// production ceilings.
+    fn limits() -> UnpackLimits {
+        UnpackLimits {
+            max_total_bytes: 1024,
+            max_entry_bytes: 1024,
+            max_entries: 100,
+        }
+    }
+
+    /// A gzipped tar of `entries` (path, contents), written to a file
+    /// in `dir`.
     fn make_archive(dir: &Path, entries: &[(&str, &[u8])]) -> PathBuf {
+        let raw: Vec<(&str, tar::EntryType, Option<&str>, &[u8])> = entries
+            .iter()
+            .map(|(name, contents)| (*name, tar::EntryType::Regular, None, *contents))
+            .collect();
+        make_raw_archive(dir, &raw)
+    }
+
+    /// A gzipped tar written header-field by header-field, bypassing
+    /// the tar crate's own path validation on the writing side — the
+    /// only way to build the hostile archives below, since
+    /// `Builder::append_data` refuses to write them. A hostile
+    /// release asset is under no such constraint.
+    fn make_raw_archive(
+        dir: &Path,
+        entries: &[(&str, tar::EntryType, Option<&str>, &[u8])],
+    ) -> PathBuf {
         let path = dir.join("Vitals.tar.gz");
         let file = File::create(&path).unwrap();
         let gz = flate2::write::GzEncoder::new(file, flate2::Compression::fast());
         let mut tar = tar::Builder::new(gz);
-        for (name, contents) in entries {
+        for (name, entry_type, link, contents) in entries {
             let mut header = tar::Header::new_gnu();
+            header.set_entry_type(*entry_type);
             header.set_size(contents.len() as u64);
             header.set_mode(0o644);
+            assert!(name.len() < 100, "fixture name too long: {name}");
+            header.as_old_mut().name[..name.len()].copy_from_slice(name.as_bytes());
+            if let Some(link) = link {
+                assert!(link.len() < 100, "fixture link too long: {link}");
+                header.as_old_mut().linkname[..link.len()].copy_from_slice(link.as_bytes());
+            }
             header.set_cksum();
-            tar.append_data(&mut header, name, *contents).unwrap();
+            tar.append(&header, *contents).unwrap();
         }
         tar.into_inner().unwrap().finish().unwrap();
         path
+    }
+
+    /// Unpack expecting refusal in the listing pass: the reason, and
+    /// proof nothing was written.
+    fn refused(archive: &Path, limits: UnpackLimits) -> String {
+        let into = tempfile::tempdir().unwrap();
+        match unpack_with_limits(archive, into.path(), limits) {
+            Err(UpdateError::BadRelease(reason)) => {
+                assert_eq!(
+                    std::fs::read_dir(into.path()).unwrap().count(),
+                    0,
+                    "refused archive still wrote into the staging directory"
+                );
+                reason
+            }
+            other => panic!("expected BadRelease refusal, got {other:?}"),
+        }
     }
 
     #[test]
     fn an_archive_over_the_unpacked_limit_is_refused_before_writing() {
         let dir = tempfile::tempdir().unwrap();
         let archive = make_archive(dir.path(), &[("Vitals.app/big", &[b'x'; 64])]);
-        let into = tempfile::tempdir().unwrap();
-        let limits = UnpackLimits {
-            max_total_bytes: 16,
-            max_entries: 100,
-        };
-        match unpack_with_limits(&archive, into.path(), limits) {
-            Err(UpdateError::BadRelease(reason)) => {
-                assert!(reason.contains("more than 16 bytes"), "{reason}")
-            }
-            other => panic!("expected BadRelease(limit), got {other:?}"),
-        }
-        // Refused in the listing pass: nothing was unpacked.
-        assert!(!into.path().join(BUNDLE_NAME).exists());
+        let reason = refused(
+            &archive,
+            UnpackLimits {
+                max_total_bytes: 16,
+                ..limits()
+            },
+        );
+        assert!(reason.contains("more than 16 bytes"), "{reason}");
+    }
+
+    #[test]
+    fn an_entry_over_the_single_entry_limit_is_refused_before_writing() {
+        let dir = tempfile::tempdir().unwrap();
+        let archive = make_archive(dir.path(), &[("Vitals.app/big", &[b'x'; 64])]);
+        let reason = refused(
+            &archive,
+            UnpackLimits {
+                max_entry_bytes: 16,
+                ..limits()
+            },
+        );
+        assert!(reason.contains("more than the 16 byte limit"), "{reason}");
     }
 
     #[test]
@@ -462,18 +715,14 @@ mod tests {
                 ("Vitals.app/c", b"c"),
             ],
         );
-        let into = tempfile::tempdir().unwrap();
-        let limits = UnpackLimits {
-            max_total_bytes: 1024,
-            max_entries: 2,
-        };
-        match unpack_with_limits(&archive, into.path(), limits) {
-            Err(UpdateError::BadRelease(reason)) => {
-                assert!(reason.contains("more than 2 entries"), "{reason}")
-            }
-            other => panic!("expected BadRelease(limit), got {other:?}"),
-        }
-        assert!(!into.path().join(BUNDLE_NAME).exists());
+        let reason = refused(
+            &archive,
+            UnpackLimits {
+                max_entries: 2,
+                ..limits()
+            },
+        );
+        assert!(reason.contains("more than 2 entries"), "{reason}");
     }
 
     #[test]
@@ -487,13 +736,238 @@ mod tests {
             ],
         );
         let into = tempfile::tempdir().unwrap();
-        let limits = UnpackLimits {
-            max_total_bytes: 1024,
-            max_entries: 100,
-        };
-        unpack_with_limits(&archive, into.path(), limits).unwrap();
+        unpack_with_limits(&archive, into.path(), limits()).unwrap();
         assert_eq!(
             std::fs::read(into.path().join("Vitals.app/Contents/MacOS/vitals")).unwrap(),
+            b"binary"
+        );
+    }
+
+    #[test]
+    fn path_traversal_and_absolute_paths_are_refused() {
+        for name in [
+            "../evil",
+            "Vitals.app/../../evil",
+            "Vitals.app/Contents/../../../evil",
+            "/tmp/evil",
+            "/Applications/Vitals.app/evil",
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let archive = make_raw_archive(
+                dir.path(),
+                &[
+                    (
+                        "Vitals.app/Contents/Info.plist",
+                        tar::EntryType::Regular,
+                        None,
+                        b"plist",
+                    ),
+                    (name, tar::EntryType::Regular, None, b"evil"),
+                ],
+            );
+            let reason = refused(&archive, limits());
+            assert!(
+                reason.contains("..") || reason.contains("absolute"),
+                "{name}: {reason}"
+            );
+        }
+    }
+
+    #[test]
+    fn an_entry_outside_the_bundle_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let archive = make_archive(
+            dir.path(),
+            &[
+                ("Vitals.app/Contents/Info.plist", b"plist"),
+                ("Other.app/evil", b"evil"),
+            ],
+        );
+        let reason = refused(&archive, limits());
+        assert!(reason.contains("outside Vitals.app"), "{reason}");
+    }
+
+    #[test]
+    fn a_symlink_pointing_outside_the_bundle_is_refused() {
+        // `Contents/link` resolving to `Vitals.app/outside`
+        // (`../outside`) would still be inside the bundle; these
+        // all land outside it or are absolute.
+        for target in [
+            "/etc/passwd",
+            "../../etc/passwd",
+            "../../outside",
+            "../../../outside",
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let archive = make_raw_archive(
+                dir.path(),
+                &[
+                    (
+                        "Vitals.app/Contents/Info.plist",
+                        tar::EntryType::Regular,
+                        None,
+                        b"plist",
+                    ),
+                    (
+                        "Vitals.app/Contents/link",
+                        tar::EntryType::Symlink,
+                        Some(target),
+                        b"",
+                    ),
+                ],
+            );
+            let reason = refused(&archive, limits());
+            assert!(reason.contains("symlink target"), "{target}: {reason}");
+        }
+    }
+
+    #[test]
+    fn an_entry_written_through_an_archive_symlink_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let archive = make_raw_archive(
+            dir.path(),
+            &[
+                (
+                    "Vitals.app/Contents/real/file",
+                    tar::EntryType::Regular,
+                    None,
+                    b"real",
+                ),
+                (
+                    "Vitals.app/Contents/link",
+                    tar::EntryType::Symlink,
+                    Some("real"),
+                    b"",
+                ),
+                (
+                    "Vitals.app/Contents/link/evil",
+                    tar::EntryType::Regular,
+                    None,
+                    b"evil",
+                ),
+            ],
+        );
+        let reason = refused(&archive, limits());
+        assert!(reason.contains("through archive symlink"), "{reason}");
+    }
+
+    #[test]
+    fn a_hardlink_pointing_outside_the_bundle_is_refused() {
+        for target in ["../../etc/passwd", "/etc/passwd", "Other.app/file"] {
+            let dir = tempfile::tempdir().unwrap();
+            let archive = make_raw_archive(
+                dir.path(),
+                &[
+                    (
+                        "Vitals.app/Contents/Info.plist",
+                        tar::EntryType::Regular,
+                        None,
+                        b"plist",
+                    ),
+                    (
+                        "Vitals.app/Contents/link",
+                        tar::EntryType::Link,
+                        Some(target),
+                        b"",
+                    ),
+                ],
+            );
+            let reason = refused(&archive, limits());
+            assert!(reason.contains("hardlink target"), "{target}: {reason}");
+        }
+    }
+
+    #[test]
+    fn a_hardlink_to_a_file_the_archive_never_wrote_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let archive = make_raw_archive(
+            dir.path(),
+            &[(
+                "Vitals.app/Contents/link",
+                tar::EntryType::Link,
+                Some("Vitals.app/Contents/not-in-archive"),
+                b"",
+            )],
+        );
+        let reason = refused(&archive, limits());
+        assert!(reason.contains("not an earlier regular file"), "{reason}");
+    }
+
+    #[test]
+    fn a_fifo_entry_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let archive = make_raw_archive(
+            dir.path(),
+            &[("Vitals.app/Contents/pipe", tar::EntryType::Fifo, None, b"")],
+        );
+        let reason = refused(&archive, limits());
+        assert!(reason.contains("unsupported entry type"), "{reason}");
+    }
+
+    #[test]
+    fn a_legitimate_bundle_symlink_unpacks() {
+        // The framework shape: real files under `Versions/A`, and
+        // `Versions/Current -> A` beside them.
+        let dir = tempfile::tempdir().unwrap();
+        let archive = make_raw_archive(
+            dir.path(),
+            &[
+                (
+                    "Vitals.app/Contents/Frameworks/X.framework/Versions/A/X",
+                    tar::EntryType::Regular,
+                    None,
+                    b"framework",
+                ),
+                (
+                    "Vitals.app/Contents/Frameworks/X.framework/Versions/Current",
+                    tar::EntryType::Symlink,
+                    Some("A"),
+                    b"",
+                ),
+                (
+                    "Vitals.app/Contents/Frameworks/X.framework/X",
+                    tar::EntryType::Symlink,
+                    Some("Versions/Current/X"),
+                    b"",
+                ),
+            ],
+        );
+        let into = tempfile::tempdir().unwrap();
+        unpack_with_limits(&archive, into.path(), limits()).unwrap();
+        let framework = into
+            .path()
+            .join("Vitals.app/Contents/Frameworks/X.framework");
+        assert_eq!(
+            std::fs::read_link(framework.join("Versions/Current")).unwrap(),
+            Path::new("A")
+        );
+        assert_eq!(std::fs::read(framework.join("X")).unwrap(), b"framework");
+    }
+
+    #[test]
+    fn a_legitimate_hardlink_unpacks() {
+        let dir = tempfile::tempdir().unwrap();
+        let archive = make_raw_archive(
+            dir.path(),
+            &[
+                (
+                    "Vitals.app/Contents/MacOS/vitals",
+                    tar::EntryType::Regular,
+                    None,
+                    b"binary",
+                ),
+                (
+                    "Vitals.app/Contents/MacOS/vitals-copy",
+                    tar::EntryType::Link,
+                    Some("Vitals.app/Contents/MacOS/vitals"),
+                    b"",
+                ),
+            ],
+        );
+        let into = tempfile::tempdir().unwrap();
+        unpack_with_limits(&archive, into.path(), limits()).unwrap();
+        assert_eq!(
+            std::fs::read(into.path().join("Vitals.app/Contents/MacOS/vitals-copy")).unwrap(),
             b"binary"
         );
     }
