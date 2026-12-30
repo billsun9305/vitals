@@ -357,14 +357,16 @@ real build it still reads `enabled`. The System Settings listing and the
 dropdown toggle are visual and **pending** the same session at the
 screen.
 
-## Menu bar display modes: what the icon costs, by construction
+## Menu bar display modes: what the icon costs
 
 The tray now has three presentations — Text (the original digits, still
 the default), Icon, and Icon + CPU — chosen from the dropdown and
 persisted in `NSUserDefaults`. This section records what the icon modes
-are built to cost. **It has not been measured on hardware yet**; the
-figures below are design properties, not readings, and the measurement
-that would settle them is described at the end.
+are built to cost, and the first on-hardware reading of the Icon mode,
+taken on 2026-12-29 (see [Measured, 2026-12-29](#measured-2026-12-29)
+at the end). The design properties below still describe the mechanism;
+the measurement is one evening's reading, with the caveats stated
+there.
 
 What does not change in any mode: the sampler, the cadence, and the rule
 that an unchanged display state touches no AppKit. The controller
@@ -403,15 +405,50 @@ and thermal signals, and a three-sample streak counter for CPU. It does
 not call `pressure::evaluate`, which walks the process table to name
 suspects; that stays dropdown/dashboard work.
 
-**Pending measurement.** On the M1 Pro above, release build, menu
-closed: cumulative CPU time for the tray pid (`ps -o time= -p <pid>`)
-over 60s in each of the three modes on a quiet machine, then
-`vmmap --summary` footprint in Icon mode after forcing a warning state
-(so a second cached variant exists). The expectation to test is that
-all three modes land inside the noise band of the 0.183% quiet-machine
-baseline and the footprint does not move outside it either; until that
-run exists, no number here should be quoted as measured. The visual
-side — glyph size and tint on light and dark menu bars, the badge dot's
-placement, the rectangle variants reading as warning/critical at menu
-bar size — likewise needs eyes on a real menu bar, which CI cannot
-provide.
+### Measured, 2026-12-29
+
+First on-hardware reading, taken the evening of 2026-12-29 on the
+M1 Pro above (MacBook Pro), running the released 0.2.0 build with the
+dashboard closed and the tray idle. Method: Activity Monitor's
+cumulative CPU time for the tray process, read at the start and end of
+a fixed window — the same cumulative-time idea as the `ps -o time=`
+readings above, taken from Activity Monitor rather than the shell.
+
+| Mode | Measured |
+|---|---|
+| Icon | **~0.31%** — 0.54s of CPU over a 176s window, dashboard closed, tray idle |
+| Text | ~0.57% — 1.00s over 175s, **not a clean reading** (see below) |
+
+Read the Icon figure against the 0.1.0-era baseline of ~0.19%
+(the Task 17 and final-figures readings above): 0.31% sits above that
+baseline and just above the 0.3% ceiling the earlier sections pass
+against. That gap should not be laid on the icon modes without more
+evidence. The leading suspect is the macmon 0.13 upgrade that shipped
+in the same release — it reads more counters than the version behind
+the 0.19% baseline (total power now includes memory, per the 0.2.0
+changelog) — but that is a hypothesis, not a finding: nothing yet
+separates macmon's share from the display modes', machine load that
+evening, or plain run-to-run noise. It is noted here as **to
+investigate**, not as an established cause.
+
+The Text figure cannot settle the comparison either. During that
+window the user was switching display modes and installing, and two
+copies of Vitals were running at once, so the 0.57% is inflated by
+activity that is not steady-state Text idle. It is recorded for
+completeness, marked **conditions not clean, to be re-measured**, and
+it supports no conclusion that Icon is cheaper than Text — on this
+evidence, that comparison is simply not made yet.
+
+**Still pending.** A clean re-measurement on the M1 Pro above, release
+build, menu and dashboard closed, one copy of Vitals running and
+nothing being switched or installed mid-window: cumulative CPU time
+for the tray pid (`ps -o time= -p <pid>`, or Activity Monitor as
+above) over a fixed window in each of the three modes on a quiet
+machine, then `vmmap --summary` footprint in Icon mode after forcing
+a warning state (so a second cached variant exists). That run is what
+would separate the modes from each other and test whether the 0.31%
+Icon reading — and the macmon 0.13 hypothesis for the rise over the
+0.19% baseline — holds up. The visual side — glyph size and tint on
+light and dark menu bars, the badge dot's placement, the rectangle
+variants reading as warning/critical at menu bar size — likewise
+needs eyes on a real menu bar, which CI cannot provide.
