@@ -6,6 +6,8 @@ uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [0.2.0] - 2026-12-29
+
 ### Added
 
 - **Menu bar icon display modes** — *Menu Bar Display* in the tray dropdown
@@ -17,6 +19,16 @@ uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   signals, and a three-sample CPU debounce; the full numbers move to the
   tooltip and accessibility value, and the update dot to the icon's corner.
   The choice persists in `NSUserDefaults` (`menuBarDisplayMode`).
+
+### Changed
+
+- **Total power now includes memory** — the macmon 0.13 upgrade replaced
+  the old all-power figure with chip power, which counts memory alongside
+  CPU, GPU and ANE, so the Power readout (and `power_total_w` in JSON)
+  reads higher than in 0.1.0 on the same workload. Nothing is wrong with
+  the machine; the number covers more of it. Dependency updates otherwise
+  (sysinfo 0.40, objc2 0.6.5, TypeScript 7, and the usual patch bumps)
+  change no behaviour.
 
 ### Security
 
