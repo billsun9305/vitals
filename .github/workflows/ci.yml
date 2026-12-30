@@ -62,7 +62,7 @@ jobs:
       - name: Release script dry run
         run: |
           scripts/release.sh --dry-run 9.9.9 | tee /dev/stderr | grep -q '9\.9\.9'
-          scripts/changelog-section.sh 0.1.0 | grep -q .
+          scripts/changelog-section.sh 0.2.0 | grep -q .
 
       - name: Bundle
         run: make bundle

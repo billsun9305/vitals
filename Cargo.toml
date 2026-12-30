@@ -3,7 +3,7 @@ resolver = "2"
 members = ["crates/core", "crates/app"]
 
 [workspace.package]
-version = "0.1.0"
+version = "0.2.0"
 edition = "2021"
 rust-version = "1.82"
 license = "MIT"
@@ -15,12 +15,12 @@ categories = ["command-line-utilities", "os::macos-apis"]
 
 [workspace.dependencies]
 vitals-core = { path = "crates/core" }
-macmon = { version = "0.8", default-features = false }
+macmon = { version = "0.13", default-features = false }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 libc = "0.2"
 time = { version = "0.3", default-features = false, features = ["std", "formatting"] }
-sysinfo = "0.39"
+sysinfo = "0.40"
 libproc = "0.14"
 clap = { version = "4", features = ["derive"] }
 objc2 = "=0.6.5"

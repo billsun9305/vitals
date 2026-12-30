@@ -6,26 +6,39 @@ use macmon::SocInfo;
 use sysinfo::System;
 
 /// Copy the static SoC description into the wire type.
+///
+/// macmon 0.10 replaced the fixed E/P counts with cpu_tiers (lowest to
+/// highest); the wire type still speaks E/P, so the lowest tier is E and
+/// everything above it counts as P, matching `build_snapshot`.
 pub fn host_from_soc(soc: &SocInfo, ncpu: usize) -> Host {
+    let ecpu_cores = soc.cpu_tiers.first().map_or(0, |t| t.cores);
+    let pcpu_cores = soc.cpu_tiers.iter().skip(1).map(|t| t.cores).sum();
     Host {
         chip: soc.chip_name.clone(),
         model: soc.mac_model.clone(),
-        ecpu_cores: soc.ecpu_cores,
-        pcpu_cores: soc.pcpu_cores,
+        ecpu_cores,
+        pcpu_cores,
         gpu_cores: soc.gpu_cores,
         ncpu,
     }
 }
 
 /// 1 / 5 / 15 minute load averages.
+///
+/// sysinfo 0.40 made this fallible for unsupported OSes; on macOS it
+/// always succeeds, and zeros are the honest fallback if that ever
+/// changes (the pressure verdict treats them as an idle machine, which
+/// is the safe direction for a number we could not read).
 pub fn load_avg() -> [f64; 3] {
-    let l = System::load_average();
-    [l.one, l.five, l.fifteen]
+    match System::load_average() {
+        Ok(l) => [l.one, l.five, l.fifteen],
+        Err(_) => [0.0; 3],
+    }
 }
 
 /// Seconds since boot.
 pub fn uptime_s() -> u64 {
-    System::uptime()
+    System::uptime().unwrap_or(0)
 }
 
 /// Logical CPU count — the denominator for load-average saturation.
@@ -65,8 +78,14 @@ mod tests {
         assert!(host.chip.contains("Apple"), "chip was {:?}", host.chip);
         assert_eq!(host.chip, soc.chip_name);
         assert_eq!(host.model, soc.mac_model);
-        assert_eq!(host.ecpu_cores, soc.ecpu_cores);
-        assert_eq!(host.pcpu_cores, soc.pcpu_cores);
+        assert_eq!(
+            host.ecpu_cores,
+            soc.cpu_tiers.first().map_or(0, |t| t.cores)
+        );
+        assert_eq!(
+            host.pcpu_cores,
+            soc.cpu_tiers.iter().skip(1).map(|t| t.cores).sum::<u8>()
+        );
         assert_eq!(host.gpu_cores, soc.gpu_cores);
         assert_eq!(host.ncpu, ncpu());
     }

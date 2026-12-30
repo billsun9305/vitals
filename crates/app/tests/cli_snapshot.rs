@@ -42,9 +42,13 @@ fn snapshot_emits_the_documented_contract() {
     ] {
         assert!(v[key].is_u64(), "{key} missing or not an integer: {v}");
     }
+    // Not ">= 8 GB": since macmon 0.13 the sampler also works inside a
+    // macOS VM (fallback power/temp sources), where the guest may have
+    // less RAM than any real Apple Silicon Mac. The contract is that the
+    // total is reported, not how big the machine is.
     assert!(
-        v["mem_total_mb"].as_u64().unwrap() >= 8192,
-        "at least 8 GB expected"
+        v["mem_total_mb"].as_u64().unwrap() > 0,
+        "mem_total_mb should be reported"
     );
     assert!(v["host"]["chip"].as_str().unwrap().contains("Apple"));
     assert_eq!(v["load_avg"].as_array().unwrap().len(), 3);

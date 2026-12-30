@@ -202,9 +202,22 @@ pub struct SnapshotInputs<'a> {
 pub fn build_snapshot(i: SnapshotInputs<'_>) -> Snapshot {
     let m = i.metrics;
 
-    let mut cores = Vec::with_capacity(m.ecpu_cores.len() + m.pcpu_cores.len());
-    for (kind, list) in [(CoreKind::E, &m.ecpu_cores), (CoreKind::P, &m.pcpu_cores)] {
-        for c in list.iter() {
+    // macmon 0.10 replaced the fixed E/P fields with cpu_tiers (lowest to
+    // highest: E,P on M1-M4; E,S on M5; P,S on M5 Pro/Max; E,P,S on M6).
+    // The wire schema still speaks E/P, so the lowest tier maps to E and
+    // the highest to P; a middle tier (M6's P) folds into P, since the
+    // schema has no third kind and dropping cores would be worse.
+    let lowest = m.cpu_tiers.first();
+    let highest = if m.cpu_tiers.len() > 1 {
+        m.cpu_tiers.last()
+    } else {
+        None
+    };
+
+    let mut cores = Vec::new();
+    for (idx, tier) in m.cpu_tiers.iter().enumerate() {
+        let kind = if idx == 0 { CoreKind::E } else { CoreKind::P };
+        for c in tier.cores.iter() {
             cores.push(Core {
                 id: cores.len(),
                 kind,
@@ -223,10 +236,10 @@ pub fn build_snapshot(i: SnapshotInputs<'_>) -> Snapshot {
         host: i.host,
         cpu_pct: pct(m.cpu_active_ratio),
         cpu_scaled_pct: pct(m.cpu_scaled_ratio),
-        ecpu_pct: pct(m.ecpu_active_ratio),
-        ecpu_freq_mhz: m.ecpu_freq_mhz,
-        pcpu_pct: pct(m.pcpu_active_ratio),
-        pcpu_freq_mhz: m.pcpu_freq_mhz,
+        ecpu_pct: pct(lowest.map_or(0.0, |t| t.active_ratio)),
+        ecpu_freq_mhz: lowest.map_or(0, |t| t.freq_mhz),
+        pcpu_pct: pct(highest.map_or(0.0, |t| t.active_ratio)),
+        pcpu_freq_mhz: highest.map_or(0, |t| t.freq_mhz),
         cores,
         gpu_pct: pct(m.gpu_active_ratio),
         gpu_freq_mhz: m.gpu_freq_mhz,
@@ -235,14 +248,19 @@ pub fn build_snapshot(i: SnapshotInputs<'_>) -> Snapshot {
         swap_total_mb: mb(m.memory.swap_total),
         swap_used_mb: mb(m.memory.swap_usage),
         mem_pressure: i.mem_pressure,
-        power_total_w: r2(m.all_power),
+        // macmon 0.12: chip_power is the whole-chip total (memory
+        // included); the old all_power now aliases it and is deprecated.
+        // This reads higher than pre-0.12 all_power on most Macs.
+        power_total_w: r2(m.chip_power),
         power_cpu_w: r2(m.cpu_power),
         power_gpu_w: r2(m.gpu_power),
         power_ane_w: r2(m.ane_power),
         power_ram_w: r2(m.ram_power),
         power_sys_w: r2(m.sys_power),
-        temp_cpu_c: r1(m.temp.cpu_temp_avg),
-        temp_gpu_c: r1(m.temp.gpu_temp_avg),
+        // Temperatures became Option upstream (None in a VM or without a
+        // sensor); the wire schema is never-null, so absent reads as 0.
+        temp_cpu_c: r1(m.temp.cpu_temp_avg.unwrap_or(0.0)),
+        temp_gpu_c: r1(m.temp.gpu_temp_avg.unwrap_or(0.0)),
         fans: m
             .fans
             .iter()
@@ -325,29 +343,43 @@ mod tests {
     #[test]
     fn cores_are_e_then_p_with_a_dense_id() {
         let m = macmon::Metrics {
-            ecpu_cores: vec![
-                macmon::CpuCoreMetrics {
-                    die_id: 0,
-                    core_id: 0,
+            cpu_tiers: vec![
+                macmon::CpuTierMetrics {
+                    label: "E".into(),
                     freq_mhz: 1104,
-                    active_ratio: 0.062,
-                    scaled_ratio: 0.02,
+                    scaled_ratio: 0.03,
+                    active_ratio: 0.08,
+                    cores: vec![
+                        macmon::CpuCoreMetrics {
+                            die_id: 0,
+                            core_id: 0,
+                            freq_mhz: 1104,
+                            active_ratio: 0.062,
+                            scaled_ratio: 0.02,
+                        },
+                        macmon::CpuCoreMetrics {
+                            die_id: 0,
+                            core_id: 1,
+                            freq_mhz: 1200,
+                            active_ratio: 0.10,
+                            scaled_ratio: 0.04,
+                        },
+                    ],
                 },
-                macmon::CpuCoreMetrics {
-                    die_id: 0,
-                    core_id: 1,
-                    freq_mhz: 1200,
-                    active_ratio: 0.10,
-                    scaled_ratio: 0.04,
+                macmon::CpuTierMetrics {
+                    label: "P".into(),
+                    freq_mhz: 3204,
+                    scaled_ratio: 0.40,
+                    active_ratio: 0.50,
+                    cores: vec![macmon::CpuCoreMetrics {
+                        die_id: 0,
+                        core_id: 0,
+                        freq_mhz: 3204,
+                        active_ratio: 0.50,
+                        scaled_ratio: 0.40,
+                    }],
                 },
             ],
-            pcpu_cores: vec![macmon::CpuCoreMetrics {
-                die_id: 0,
-                core_id: 0,
-                freq_mhz: 3204,
-                active_ratio: 0.50,
-                scaled_ratio: 0.40,
-            }],
             ..Default::default()
         };
         let s = build_snapshot(inputs_for(&m));
@@ -390,7 +422,7 @@ mod tests {
     #[test]
     fn watts_round_to_two_decimals() {
         let m = macmon::Metrics {
-            all_power: 8.1234,
+            chip_power: 8.1234,
             cpu_power: 3.4051,
             ..Default::default()
         };
