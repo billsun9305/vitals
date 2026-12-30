@@ -6,6 +6,27 @@ uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Security
+
+- **A withdrawn update is no longer installed from the parked offer** —
+  the installer now re-reads `releases/latest` before downloading and
+  again before swapping the staged bundle into place, and installs only
+  if the release is still the latest one offered, at the same version
+  and asset URLs the check saw. A release yanked, superseded, turned
+  back into a draft, or stripped of its assets between the check and
+  the install — including one parked behind an in-flight check — is
+  refused, its staging directory removed, and the stale menu offer
+  dropped in favour of a fresh check. If `latest` cannot be re-read,
+  the install fails closed instead of trusting the parked copy.
+- ***View Release* only opens pages inside this repository** — the
+  release page URL comes from the network's `html_url`, so it now gets
+  the same prefix discipline as the asset URLs: only
+  `https://github.com/billsun9305/vitals/…` is accepted, anything else
+  (another host, a sibling repository, a non-https scheme, dot segments
+  that normalise out of the repository) is replaced with the canonical
+  release page when the release is read, and re-checked at the point of
+  opening before anything is handed to the browser.
+
 ## [0.2.1] - 2026-12-30
 
 ### Added

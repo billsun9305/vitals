@@ -8,7 +8,7 @@
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use sha2::{Digest, Sha256};
 use vitals::update::install::{prepare, prepare_in};
@@ -139,6 +139,7 @@ fn snapshot(dir: &Path) -> Vec<(PathBuf, Vec<u8>)> {
 /// What the fixture serves. Statuses are 200 unless a test overrides one.
 struct Files {
     latest: Vec<u8>,
+    latest_status: u16,
     sums: Vec<u8>,
     sums_status: u16,
     archive: Vec<u8>,
@@ -154,6 +155,7 @@ impl Files {
         let sums = format!("{}  {name}\n", sha256_hex(&archive));
         Files {
             latest: latest_json(base, version, &name),
+            latest_status: 200,
             sums: sums.into_bytes(),
             sums_status: 200,
             archive,
@@ -184,6 +186,9 @@ struct Fixture {
     base: String,
     server: Arc<tiny_http::Server>,
     thread: Option<std::thread::JoinHandle<()>>,
+    /// What is being served, shared so a test can change `latest` after
+    /// the release under test was read from it — the withdrawal cases.
+    files: Option<Arc<Mutex<Files>>>,
 }
 
 impl Fixture {
@@ -194,27 +199,40 @@ impl Fixture {
             base: format!("http://127.0.0.1:{port}/"),
             server,
             thread: None,
+            files: None,
         }
     }
 
     fn serve(&mut self, files: Files) {
+        let files = Arc::new(Mutex::new(files));
+        self.files = Some(Arc::clone(&files));
         let server = Arc::clone(&self.server);
         self.thread = Some(std::thread::spawn(move || {
             for request in server.incoming_requests() {
                 let url = request.url().to_string();
-                let (status, body) = if url == "/releases/latest" {
-                    (200, files.latest.clone())
-                } else if url == "/SHA256SUMS" {
-                    (files.sums_status, files.sums.clone())
-                } else if url == format!("/{}", files.archive_name) {
-                    (files.archive_status, files.archive.clone())
-                } else {
-                    (404, b"not found".to_vec())
+                let (status, body) = {
+                    let files = files.lock().unwrap();
+                    if url == "/releases/latest" {
+                        (files.latest_status, files.latest.clone())
+                    } else if url == "/SHA256SUMS" {
+                        (files.sums_status, files.sums.clone())
+                    } else if url == format!("/{}", files.archive_name) {
+                        (files.archive_status, files.archive.clone())
+                    } else {
+                        (404, b"not found".to_vec())
+                    }
                 };
                 let _ =
                     request.respond(tiny_http::Response::from_data(body).with_status_code(status));
             }
         }));
+    }
+
+    /// Change what is served, mid-test: `latest` moves on after the
+    /// release under test was parked, as it does when a release is
+    /// withdrawn between the check and the install.
+    fn update_files(&self, edit: impl FnOnce(&mut Files)) {
+        edit(&mut self.files.as_ref().unwrap().lock().unwrap());
     }
 
     fn source(&self) -> Source {
@@ -445,4 +463,109 @@ fn server_errors_are_reported_and_nothing_changes() {
         let err = expect_failure_for(&source, &release, &installed, tmp.path());
         assert!(matches!(err, UpdateError::Http(_)), "{err}");
     }
+}
+
+/// The parked-install cases: the release was read from `latest` (the
+/// check), and then `latest` moved before the install ran. Each way it
+/// can move — withdrawn, superseded, stripped of assets, turned back
+/// into a draft, re-cut under different asset URLs — must refuse the
+/// install and leave neither staging nor a changed bundle behind.
+#[test]
+fn a_release_no_longer_offered_is_not_installed() {
+    let tmp = tempfile::tempdir().unwrap();
+    let installed = make_bundle(&tmp.path().join("installed"), OLD);
+    let new_app = make_bundle(&tmp.path().join("new"), NEW);
+    let archive = tarball(&new_app, None);
+    let name = archive_name(Version::parse(NEW).unwrap());
+
+    type MovedLatest = Box<dyn Fn(&str) -> Vec<u8>>;
+    let cases: Vec<(&str, MovedLatest)> = vec![
+        (
+            "withdrawn: latest fell back to the old version",
+            Box::new(|base| latest_json(base, OLD, &archive_name(Version::parse(OLD).unwrap()))),
+        ),
+        (
+            "superseded by a newer release",
+            Box::new(|base| {
+                latest_json(
+                    base,
+                    "0.1.2",
+                    &archive_name(Version::parse("0.1.2").unwrap()),
+                )
+            }),
+        ),
+        (
+            "the tarball asset was deleted",
+            Box::new(|base| {
+                serde_json::to_vec(&serde_json::json!({
+                    "tag_name": format!("v{NEW}"), "draft": false, "prerelease": false,
+                    "html_url": format!("{base}releases/tag/v{NEW}"), "body": "",
+                    "assets": [
+                        {"name": "SHA256SUMS", "browser_download_url": format!("{base}SHA256SUMS")}
+                    ]
+                }))
+                .unwrap()
+            }),
+        ),
+        (
+            "turned back into a draft",
+            Box::new(|base| {
+                let mut v: serde_json::Value = serde_json::from_slice(&latest_json(
+                    base,
+                    NEW,
+                    &archive_name(Version::parse(NEW).unwrap()),
+                ))
+                .unwrap();
+                v["draft"] = serde_json::Value::Bool(true);
+                serde_json::to_vec(&v).unwrap()
+            }),
+        ),
+        (
+            "re-cut under different asset URLs",
+            Box::new(move |base| {
+                serde_json::to_vec(&serde_json::json!({
+                    "tag_name": format!("v{NEW}"), "draft": false, "prerelease": false,
+                    "html_url": format!("{base}releases/tag/v{NEW}"), "body": "",
+                    "assets": [
+                        {"name": name, "browser_download_url": format!("{base}recut/{name}")},
+                        {"name": "SHA256SUMS", "browser_download_url": format!("{base}recut/SHA256SUMS")}
+                    ]
+                }))
+                .unwrap()
+            }),
+        ),
+    ];
+
+    for (what, moved_latest) in cases {
+        let mut fx = Fixture::start();
+        let base = fx.base.clone();
+        fx.serve(Files::consistent(&base, NEW, archive.clone()));
+        // The check: the parked release, as offered then.
+        let (source, release) = (fx.source(), fx.release());
+        assert_eq!(release.version, Version::parse(NEW).unwrap());
+        // Then the world moves.
+        let latest = moved_latest(&base);
+        fx.update_files(|files| files.latest = latest);
+        let err = expect_failure_for(&source, &release, &installed, tmp.path());
+        assert!(
+            matches!(err, UpdateError::Withdrawn(_)),
+            "{what}: expected a withdrawal refusal, got {err}"
+        );
+    }
+}
+
+/// If `latest` cannot be re-read at install time at all, the install
+/// fails closed rather than trusting the parked release.
+#[test]
+fn an_unreadable_latest_at_install_time_fails_closed() {
+    let tmp = tempfile::tempdir().unwrap();
+    let installed = make_bundle(&tmp.path().join("installed"), OLD);
+    let new_app = make_bundle(&tmp.path().join("new"), NEW);
+    let mut fx = Fixture::start();
+    let base = fx.base.clone();
+    fx.serve(Files::consistent(&base, NEW, tarball(&new_app, None)));
+    let (source, release) = (fx.source(), fx.release());
+    fx.update_files(|files| files.latest_status = 404);
+    let err = expect_failure_for(&source, &release, &installed, tmp.path());
+    assert!(matches!(err, UpdateError::Http(_)), "{err}");
 }
