@@ -1,6 +1,16 @@
 //! Every serde type `vitals` emits. This module is the agent contract:
 //! adding a field is free, renaming or removing one is a breaking change
 //! that must bump `SCHEMA_VERSION`.
+//!
+//! The contract is never-null, and that includes numbers: JSON has no
+//! NaN or infinity, and serde_json would silently emit a non-finite
+//! float as `null`, breaking every consumer typed against `number`.
+//! So a non-finite reading (NaN, +inf, -inf — a sensor or delta that
+//! produced garbage) is emitted as `0`, the same value an absent
+//! temperature already reads as. That policy is enforced twice: the
+//! constructors below sanitize what they build, and every float field
+//! serializes through `serialize_finite_*`, so even a hand-built
+//! `Snapshot` cannot put a `null` on the wire.
 
 use serde::{Deserialize, Serialize};
 use time::{format_description::well_known::Rfc3339, OffsetDateTime};
@@ -72,6 +82,7 @@ pub struct Core {
     pub kind: CoreKind,
     pub die_id: usize,
     pub core_id: usize,
+    #[serde(serialize_with = "serialize_finite_f32")]
     pub pct: f32,
     pub freq_mhz: u32,
 }
@@ -91,14 +102,19 @@ pub struct Snapshot {
     pub sample_ms: u32,
     pub host: Host,
     /// Utilization: fraction of the window any core was active, x100.
+    #[serde(serialize_with = "serialize_finite_f32")]
     pub cpu_pct: f32,
     /// Work rate: active residency weighted by frequency against the core max, x100.
+    #[serde(serialize_with = "serialize_finite_f32")]
     pub cpu_scaled_pct: f32,
+    #[serde(serialize_with = "serialize_finite_f32")]
     pub ecpu_pct: f32,
     pub ecpu_freq_mhz: u32,
+    #[serde(serialize_with = "serialize_finite_f32")]
     pub pcpu_pct: f32,
     pub pcpu_freq_mhz: u32,
     pub cores: Vec<Core>,
+    #[serde(serialize_with = "serialize_finite_f32")]
     pub gpu_pct: f32,
     pub gpu_freq_mhz: u32,
     pub mem_total_mb: u64,
@@ -106,16 +122,25 @@ pub struct Snapshot {
     pub swap_total_mb: u64,
     pub swap_used_mb: u64,
     pub mem_pressure: PressureLevel,
+    #[serde(serialize_with = "serialize_finite_f32")]
     pub power_total_w: f32,
+    #[serde(serialize_with = "serialize_finite_f32")]
     pub power_cpu_w: f32,
+    #[serde(serialize_with = "serialize_finite_f32")]
     pub power_gpu_w: f32,
+    #[serde(serialize_with = "serialize_finite_f32")]
     pub power_ane_w: f32,
+    #[serde(serialize_with = "serialize_finite_f32")]
     pub power_ram_w: f32,
+    #[serde(serialize_with = "serialize_finite_f32")]
     pub power_sys_w: f32,
+    #[serde(serialize_with = "serialize_finite_f32")]
     pub temp_cpu_c: f32,
+    #[serde(serialize_with = "serialize_finite_f32")]
     pub temp_gpu_c: f32,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub fans: Vec<Fan>,
+    #[serde(serialize_with = "serialize_finite_f64_3")]
     pub load_avg: [f64; 3],
     pub uptime_s: u64,
     pub thermal_state: ThermalState,
@@ -128,6 +153,7 @@ pub struct ProcRow {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub app: Option<String>,
     /// Per-process CPU percent. Exceeds 100 on multi-core work, like `ps`.
+    #[serde(serialize_with = "serialize_finite_f32")]
     pub cpu_pct: f32,
     pub mem_mb: u64,
     pub threads: u32,
@@ -171,11 +197,48 @@ pub struct Verdict {
     pub summary: String,
 }
 
+/// The never-null policy for one reading: finite passes through,
+/// NaN/infinity read as 0 (see the module docs).
+pub(crate) fn finite_f32(v: f32) -> f32 {
+    if v.is_finite() {
+        v
+    } else {
+        0.0
+    }
+}
+
+pub(crate) fn finite_f64(v: f64) -> f64 {
+    if v.is_finite() {
+        v
+    } else {
+        0.0
+    }
+}
+
+fn serialize_finite_f32<S>(v: &f32, serializer: S) -> Result<S::Ok, S::Error>
+where
+    S: serde::Serializer,
+{
+    serializer.serialize_f32(finite_f32(*v))
+}
+
+fn serialize_finite_f64_3<S>(v: &[f64; 3], serializer: S) -> Result<S::Ok, S::Error>
+where
+    S: serde::Serializer,
+{
+    use serde::ser::SerializeSeq;
+    let mut seq = serializer.serialize_seq(Some(3))?;
+    for item in v {
+        seq.serialize_element(&finite_f64(*item))?;
+    }
+    seq.end()
+}
+
 fn r1(v: f32) -> f32 {
-    (v * 10.0).round() / 10.0
+    finite_f32((finite_f32(v) * 10.0).round() / 10.0)
 }
 fn r2(v: f32) -> f32 {
-    (v * 100.0).round() / 100.0
+    finite_f32((finite_f32(v) * 100.0).round() / 100.0)
 }
 fn pct(ratio: f32) -> f32 {
     r1(ratio * 100.0)
@@ -270,7 +333,7 @@ pub fn build_snapshot(i: SnapshotInputs<'_>) -> Snapshot {
                 max_rpm: f.max_rpm,
             })
             .collect(),
-        load_avg: i.load_avg,
+        load_avg: i.load_avg.map(finite_f64),
         uptime_s: i.uptime_s,
         thermal_state: i.thermal_state,
     }
@@ -473,6 +536,85 @@ mod tests {
             threads: 4,
         };
         assert!(!serde_json::to_string(&row).unwrap().contains("app"));
+    }
+
+    #[test]
+    fn non_finite_readings_serialize_as_zero_never_null() {
+        // serde_json emits NaN/infinity as `null` by default, which
+        // would silently break the never-null contract. Every float
+        // field must read as 0 instead, however the value got in.
+        let mut m = macmon::Metrics {
+            cpu_active_ratio: f32::NAN,
+            cpu_scaled_ratio: f32::INFINITY,
+            gpu_active_ratio: f32::NEG_INFINITY,
+            chip_power: f32::NAN,
+            cpu_power: f32::INFINITY,
+            gpu_power: f32::NEG_INFINITY,
+            ane_power: f32::NAN,
+            ram_power: f32::INFINITY,
+            sys_power: f32::NEG_INFINITY,
+            cpu_tiers: vec![macmon::CpuTierMetrics {
+                label: "E".into(),
+                freq_mhz: 1104,
+                scaled_ratio: f32::NAN,
+                active_ratio: f32::NAN,
+                cores: vec![macmon::CpuCoreMetrics {
+                    die_id: 0,
+                    core_id: 0,
+                    freq_mhz: 1104,
+                    active_ratio: f32::INFINITY,
+                    scaled_ratio: f32::NAN,
+                }],
+            }],
+            ..Default::default()
+        };
+        m.temp.cpu_temp_avg = Some(f32::NAN);
+        m.temp.gpu_temp_avg = Some(f32::INFINITY);
+        let mut inputs = inputs_for(&m);
+        inputs.load_avg = [f64::NAN, f64::INFINITY, 1.5];
+        let s = build_snapshot(inputs);
+        // Sanitized at construction, so `--human` and the tray see 0 too.
+        assert_eq!(s.cpu_pct, 0.0);
+        assert_eq!(s.power_total_w, 0.0);
+        assert_eq!(s.temp_cpu_c, 0.0);
+        assert_eq!(s.load_avg, [0.0, 0.0, 1.5]);
+        let json = serde_json::to_string(&s).unwrap();
+        assert!(!json.contains("null"), "non-finite leaked as null: {json}");
+        let value: serde_json::Value = serde_json::from_str(&json).unwrap();
+        for field in [
+            "cpu_pct",
+            "cpu_scaled_pct",
+            "ecpu_pct",
+            "gpu_pct",
+            "power_total_w",
+            "power_cpu_w",
+            "power_gpu_w",
+            "power_ane_w",
+            "power_ram_w",
+            "power_sys_w",
+            "temp_cpu_c",
+            "temp_gpu_c",
+        ] {
+            assert_eq!(value[field], 0.0, "{field} should read as 0");
+        }
+        assert_eq!(value["cores"][0]["pct"], 0.0);
+        assert_eq!(value["load_avg"], serde_json::json!([0.0, 0.0, 1.5]));
+    }
+
+    #[test]
+    fn a_hand_built_snapshot_cannot_serialize_null_either() {
+        // The serializer is the backstop: even bypassing
+        // `build_snapshot`, a non-finite field emits 0, not null.
+        let row = ProcRow {
+            pid: 1,
+            name: "launchd".into(),
+            app: None,
+            cpu_pct: f32::NAN,
+            mem_mb: 12,
+            threads: 4,
+        };
+        let json = serde_json::to_value(&row).unwrap();
+        assert_eq!(json["cpu_pct"], 0.0);
     }
 
     #[test]

@@ -4,7 +4,7 @@
 //! twice, `MINIMUM_CPU_UPDATE_INTERVAL` apart) and must therefore never run
 //! on the tray's tick. Only `top` and `pressure` call it.
 
-use crate::schema::ProcRow;
+use crate::schema::{finite_f32, ProcRow};
 use libproc::proc_pid::pidinfo;
 use libproc::task_info::TaskInfo;
 use std::collections::HashMap;
@@ -133,7 +133,7 @@ pub fn collect() -> Vec<ProcSample> {
             pid: p.pid,
             name: p.name.clone(),
             app: resolve_app(p.pid, &by_pid),
-            cpu_pct: (p.cpu_pct * 10.0).round() / 10.0,
+            cpu_pct: finite_f32((finite_f32(p.cpu_pct) * 10.0).round() / 10.0),
             mem_mb: p.mem_bytes / (1024 * 1024),
             threads: thread_count(p.pid),
         })
@@ -165,7 +165,8 @@ pub fn to_rows(samples: &[ProcSample]) -> Vec<ProcRow> {
             pid: p.pid,
             name: p.name.clone(),
             app: p.app.clone(),
-            cpu_pct: p.cpu_pct,
+            // Never-null wire policy (see schema.rs): garbage reads as 0.
+            cpu_pct: finite_f32(p.cpu_pct),
             mem_mb: p.mem_mb,
             threads: p.threads,
         })
@@ -272,6 +273,19 @@ mod tests {
             by_cpu.iter().map(|p| p.pid).collect::<Vec<_>>(),
             vec![2, 5, 9]
         );
+    }
+
+    #[test]
+    fn to_rows_reads_non_finite_cpu_as_zero() {
+        let rows = to_rows(&[
+            sample(1, f32::NAN, 10),
+            sample(2, f32::INFINITY, 10),
+            sample(3, 42.0, 10),
+        ]);
+        assert_eq!(rows[0].cpu_pct, 0.0);
+        assert_eq!(rows[1].cpu_pct, 0.0);
+        assert_eq!(rows[2].cpu_pct, 42.0);
+        assert!(!serde_json::to_string(&rows).unwrap().contains("null"));
     }
 
     #[test]

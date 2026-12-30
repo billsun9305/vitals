@@ -1,7 +1,7 @@
 //! Static machine identity plus the two scheduler-level numbers `macmon`
 //! does not report.
 
-use crate::schema::Host;
+use crate::schema::{finite_f64, Host};
 use macmon::SocInfo;
 use sysinfo::System;
 
@@ -31,7 +31,7 @@ pub fn host_from_soc(soc: &SocInfo, ncpu: usize) -> Host {
 /// is the safe direction for a number we could not read).
 pub fn load_avg() -> [f64; 3] {
     match System::load_average() {
-        Ok(l) => [l.one, l.five, l.fifteen],
+        Ok(l) => [finite_f64(l.one), finite_f64(l.five), finite_f64(l.fifteen)],
         Err(_) => [0.0; 3],
     }
 }
