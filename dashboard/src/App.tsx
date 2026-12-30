@@ -9,6 +9,7 @@ import { RangeControl } from './components/RangeControl'
 import { StatTile } from './components/StatTile'
 import { Verdict } from './components/Verdict'
 import { celsius, clock, gb, levelFor, mhz, pct, uptime, watts, type Level } from './format'
+import { getJSON } from './api'
 import { useHistory } from './hooks/useHistory'
 import type { RangeSec } from './ranges'
 import { useVisiblePolling } from './hooks/useVisiblePolling'
@@ -20,19 +21,6 @@ const SNAPSHOT_POLL_MS = 1000
 // Process enumeration (`/api/top`) is the most expensive sample the server
 // takes, so the dashboard asks for it far less often than the snapshot.
 const TOP_AND_PRESSURE_POLL_MS = 5000
-
-async function getJSON<T>(path: string): Promise<T> {
-  const r = await fetch(path)
-  if (!r.ok) {
-    // Every error body is JSON with an `error` message (docs/agents.md);
-    // surface the server's own words — "sampler stale: no successful
-    // sample for 42s (last error: …)" tells the user what happened in a
-    // way "HTTP 503" does not.
-    const body = (await r.json().catch(() => null)) as { error?: string } | null
-    throw new Error(body?.error ?? `${path} → HTTP ${r.status}`)
-  }
-  return (await r.json()) as T
-}
 
 /** Memory is judged by the kernel's pressure signal, not the used fraction. */
 function memLevel(p: PressureLevel): Level {
