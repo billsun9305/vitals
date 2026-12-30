@@ -9,8 +9,8 @@ whole thing in their head, and the rules below exist to keep it that way.
   Linux build: the sampler reads Apple's IOReport, which only exists here.
 - Rust, via `rustup`. `rust-toolchain.toml` selects the current stable
   toolchain with the `aarch64-apple-darwin` target, and rustup installs it
-  the first time you run `cargo`. The minimum supported version is the
-  `rust-version` in `Cargo.toml`.
+  the first time you run `cargo`. The minimum supported version is
+  Rust 1.95, the `rust-version` in `Cargo.toml`.
 - Node 22 or newer, for the dashboard in `dashboard/`.
 
 No `sudo` and no entitlements. A local build is ad-hoc signed;

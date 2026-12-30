@@ -46,8 +46,8 @@ ln -s /Applications/Vitals.app/Contents/MacOS/vitals ~/.local/bin/vitals
 
 ### From source, menu bar app
 
-You need `git`, Rust via [rustup](https://rustup.rs) (`rust-toolchain.toml`
-picks the toolchain) and Node 22 or newer.
+You need `git`, Rust 1.95 or newer via [rustup](https://rustup.rs)
+(`rust-toolchain.toml` picks the toolchain) and Node 22 or newer.
 
 ```bash
 git clone https://github.com/billsun9305/vitals.git
