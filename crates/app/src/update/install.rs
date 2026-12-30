@@ -3,11 +3,14 @@
 //! nothing touches AppKit.
 //!
 //! The order is the design's: stage next to the bundle (same volume, so
-//! the final swap is a rename), download `SHA256SUMS` then the tarball,
-//! check the hash, unpack, check the version inside, check the signature,
-//! spawn the relaunch helper, swap. The first failure stops the run and
-//! `Staged`'s `Drop` removes the staging directory, so the installed bundle
-//! is untouched by anything but a successful `swap_into`.
+//! the final swap is a rename), re-read `releases/latest` to confirm the
+//! release being installed is still the one offered (it may have been
+//! withdrawn since the check that found it), download `SHA256SUMS` then
+//! the tarball, check the hash, unpack, check the version inside, check
+//! the signature, re-read `releases/latest` once more, spawn the relaunch
+//! helper, swap. The first failure stops the run and `Staged`'s `Drop`
+//! removes the staging directory, so the installed bundle is untouched by
+//! anything but a successful `swap_into`.
 
 use std::collections::BTreeSet;
 use std::fs::File;
@@ -25,7 +28,9 @@ use sha2::{Digest, Sha256};
 
 use super::codesign;
 use super::http;
-use super::release::{expected_sum, Release, Source, UpdateError, Version};
+use super::release::{
+    ensure_still_latest, expected_sum, parse_latest, Release, Source, UpdateError, Version,
+};
 
 /// The tarball's one top-level entry, and the name the bundle keeps.
 pub const BUNDLE_NAME: &str = "Vitals.app";
@@ -168,6 +173,12 @@ pub fn prepare_in(dir: PathBuf, source: &Source, release: &Release) -> Result<St
         )));
     }
 
+    // The release may have sat in the menu for days, or been parked
+    // behind an in-flight check: before spending a download on it,
+    // confirm it is still the latest one offered. A withdrawal found
+    // here returns through `Staged`'s `Drop`, like every other failure.
+    revalidate(source, release)?;
+
     // Step 2: download, each under its ceiling. The sums first, so a
     // bad tarball is never kept. An over-limit body aborts the transfer
     // mid-stream and returns through `Staged`'s `Drop`, which removes
@@ -209,11 +220,37 @@ pub fn prepare_in(dir: PathBuf, source: &Source, release: &Release) -> Result<St
     Ok(staged)
 }
 
+/// Re-read `releases/latest` and confirm `release` is still the release
+/// on offer — same version, same asset URLs (see `ensure_still_latest`).
+///
+/// Fail-closed on every path: a network failure aborts the install rather
+/// than waving through a release that might have been withdrawn, and a
+/// `latest` that no longer parses as an installable release (its assets
+/// deleted, the release turned back into a draft or a pre-release) is a
+/// withdrawal, not a reason to install the parked copy anyway.
+fn revalidate(source: &Source, release: &Release) -> Result<(), UpdateError> {
+    let json = http::fetch(&source.api_latest)?;
+    let latest = parse_latest(&json, source).map_err(|e| match e {
+        UpdateError::BadRelease(reason) => UpdateError::Withdrawn(format!(
+            "Vitals {} is no longer offered as an installable release ({reason}); it was not installed",
+            release.version
+        )),
+        other => other,
+    })?;
+    ensure_still_latest(release, &latest)
+}
+
 /// The whole install: prepare, spawn the helper, swap. The helper is
 /// cancelled if the swap fails, so nothing relaunches an unchanged bundle.
 /// The caller terminates the app afterwards, on the main thread.
 pub fn run(source: &Source, release: &Release, app_url: &Path) -> Result<(), UpdateError> {
     let staged = prepare(source, release, app_url)?;
+    // `prepare` revalidated before downloading; do it again now that the
+    // bundle is staged, so a withdrawal that landed while the tarball
+    // was in flight still stops the swap. On failure `staged` drops and
+    // removes the staging directory, downloaded bundle included, and no
+    // helper has been spawned yet.
+    revalidate(source, release)?;
     let helper = Helper::spawn(std::process::id(), app_url)?;
     match staged.swap_into(app_url) {
         Ok(()) => Ok(()),

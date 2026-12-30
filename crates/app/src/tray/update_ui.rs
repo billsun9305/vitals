@@ -29,7 +29,7 @@ use crate::update::checker::{
     self, CheckOutcome, Slot, UpdateState, CHECK_PERIOD_S, CHECK_TOLERANCE_S, FIRST_CHECK_S,
 };
 use crate::update::install;
-use crate::update::release::{Release, Source, Version};
+use crate::update::release::{Release, Source, UpdateError, Version};
 
 use super::controller::Controller;
 use super::login_item::{self, LoginStatus};
@@ -74,8 +74,20 @@ pub(super) fn alert(mtm: MainThreadMarker, message: &str, informative: &str) {
     alert.runModal();
 }
 
-/// Open a web page in the default browser.
-pub(super) fn open_page(url: &str) {
+/// Open a release page in the default browser — but only a page inside
+/// the repository this source serves (`https://github.com/billsun9305/
+/// vitals/…` for the shipped source). `page_url` originates in the
+/// network's `html_url`; `parse_latest` already replaces anything
+/// outside the prefix with the canonical page, and this is the second
+/// gate, at the point of opening, so no `Release` however it was built
+/// can send the browser (or, via a non-http scheme, another app)
+/// somewhere else. Refusing is silent apart from the log line: the user
+/// clicked *View Release* on an alert that has already closed.
+pub(super) fn open_page(url: &str, source: Option<&Source>) {
+    if !source.is_some_and(|source| source.allows_page_url(url)) {
+        eprintln!("vitals: refusing to open {url}: not a page of this repository");
+        return;
+    }
     match NSURL::URLWithString(&NSString::from_str(url)) {
         Some(ns_url) if NSWorkspace::sharedWorkspace().openURL(&ns_url) => {}
         _ => eprintln!("vitals: could not open {url}"),
@@ -147,7 +159,9 @@ pub(super) struct UpdateIvars {
     /// The version that was being installed travels with the result, so
     /// `install_finished` names the release that was actually installed
     /// even if a check that landed in between replaced `state.available`.
-    pub(super) install_slot: Slot<(Version, Result<(), String>)>,
+    /// The error travels typed, not as a string, so a withdrawal can be
+    /// told apart from a transient failure and cleaned up after.
+    pub(super) install_slot: Slot<(Version, Result<(), UpdateError>)>,
     /// The 30 s one-shot and the daily repeat, kept so they are not
     /// collected. Never invalidated: they live as long as the tray.
     pub(super) timers: RefCell<Vec<Retained<NSTimer>>>,
@@ -294,8 +308,11 @@ impl Controller {
     /// line on stderr and nothing else. A release parked in
     /// `pending_install` by `start_install` (I1) is installed now that
     /// `checking` is clear, ahead of reporting this check's own outcome —
-    /// the user already chose that release, and the installer re-verifies
-    /// hash and signature regardless of what this check found.
+    /// the user already chose that release, and the installer re-reads
+    /// `releases/latest` before downloading and again before swapping —
+    /// so a release this check just found withdrawn is refused there,
+    /// with the staging directory cleaned up, rather than installed from
+    /// the parked copy — and re-verifies hash and signature regardless.
     pub(super) fn check_finished(&self) {
         let Some((outcome, manual)) = self.ivars().update.check_slot.lock().unwrap().take() else {
             return;
@@ -358,7 +375,7 @@ impl Controller {
         if response == NSAlertFirstButtonReturn {
             self.start_install(release.clone());
         } else if response == NSAlertThirdButtonReturn {
-            open_page(&release.page_url);
+            open_page(&release.page_url, self.ivars().update.source.as_ref());
         }
     }
 
@@ -400,7 +417,7 @@ impl Controller {
         std::thread::Builder::new()
             .name("vitals-update-install".into())
             .spawn(move || {
-                let result = install::run(&source, &release, &app_url).map_err(|e| e.to_string());
+                let result = install::run(&source, &release, &app_url);
                 *slot.lock().unwrap() = Some((version, result));
                 post(INSTALL_DONE);
             })
@@ -412,7 +429,11 @@ impl Controller {
     /// exit: terminate. Failure means nothing changed: say why, naming the
     /// version that was actually installed — it travelled with the result
     /// rather than being re-read from `state.available`, which a check
-    /// landing during the install may since have replaced or cleared.
+    /// landing during the install may since have replaced or cleared. A
+    /// withdrawal is cleaned up after as well: the stale offer leaves the
+    /// menu (unless a check in between already replaced it with a
+    /// different release) and a fresh check finds whatever is offered now,
+    /// so a yanked version is not left sitting there to be retried.
     pub(super) fn install_finished(&self) {
         let Some((version, result)) = self.ivars().update.install_slot.lock().unwrap().take()
         else {
@@ -422,7 +443,28 @@ impl Controller {
         self.ivars().update.state.borrow_mut().installing = false;
         match result {
             Ok(()) => NSApplication::sharedApplication(mtm).terminate(None),
-            Err(reason) => alert(mtm, &format!("Couldn't install Vitals {version}"), &reason),
+            Err(error) => {
+                let withdrawn = matches!(error, UpdateError::Withdrawn(_));
+                alert(
+                    mtm,
+                    &format!("Couldn't install Vitals {version}"),
+                    &error.to_string(),
+                );
+                if withdrawn {
+                    {
+                        let mut state = self.ivars().update.state.borrow_mut();
+                        if state
+                            .available
+                            .as_ref()
+                            .is_some_and(|release| release.version == version)
+                        {
+                            state.available = None;
+                        }
+                    }
+                    self.refresh_title();
+                    self.start_check(false);
+                }
+            }
         }
     }
 
