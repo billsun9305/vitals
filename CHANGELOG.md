@@ -6,6 +6,8 @@ uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [0.2.1] - 2026-12-30
+
 ### Added
 
 - **App icon** — `Vitals.app` now carries its own icon (a chip with an
