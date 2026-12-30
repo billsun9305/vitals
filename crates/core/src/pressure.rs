@@ -8,11 +8,24 @@
 use crate::history::Observation;
 use crate::procs::ProcSample;
 use crate::schema::{
-    PressureLevel, Reason, Severity, Suspect, ThermalState, Verdict, SCHEMA_VERSION,
+    finite_f32, finite_f64, PressureLevel, Reason, Severity, Suspect, ThermalState, Verdict,
+    SCHEMA_VERSION,
 };
 
-const SWAP_GROWTH_MB: u64 = 256;
-const SWAP_GROWTH_FAST_MB: u64 = 1024;
+/// Swap growth is judged as a *rate*, not an absolute delta: the same
+/// 256 MB means thrashing when it lands in a minute and nothing much
+/// when it accumulated over the whole 15-minute baseline window, and a
+/// large swap *stock* that is not growing is not pressure at all. The
+/// per-minute thresholds are the old absolute ones read at a one-minute
+/// baseline, so a verdict a minute after the previous question is
+/// unchanged; only longer (or shorter) gaps are judged differently.
+///
+/// `SWAP_GROWTH_MIN_MB` stays as an absolute floor under both tiers, so
+/// a few MB of allocation jitter inside a second or two cannot
+/// extrapolate into a scary per-minute rate.
+const SWAP_GROWTH_MB_PER_MIN: u64 = 256;
+const SWAP_GROWTH_FAST_MB_PER_MIN: u64 = 1024;
+const SWAP_GROWTH_MIN_MB: u64 = 256;
 const MEM_FULL_RATIO: f64 = 0.90;
 const LOAD_SATURATED: f64 = 2.0;
 const LOAD_SATURATED_HARD: f64 = 4.0;
@@ -69,20 +82,29 @@ pub fn evaluate(i: PressureInputs) -> Verdict {
     if let Some(prev) = i.prev {
         let grew = i.now.swap_used_mb.saturating_sub(prev.swap_used_mb);
         let elapsed = i.now.unix_s.saturating_sub(prev.unix_s);
-        if grew >= SWAP_GROWTH_FAST_MB {
+        // Timestamps are second-precision, so two questions inside the
+        // same second report `elapsed == 0` for a real gap of up to a
+        // second; rating that gap as one second is the honest bound
+        // (and keeps the division defined). The absolute floor below
+        // is what stops same-second jitter from firing.
+        let rated_s = elapsed.max(1);
+        // Cross-multiplied in u128 instead of dividing into a float:
+        // exact at the threshold, and a corrupt baseline claiming an
+        // astronomical swap figure cannot overflow the comparison.
+        let at_least_rate = |mb_per_min: u64| {
+            grew >= SWAP_GROWTH_MIN_MB
+                && u128::from(grew) * 60 >= u128::from(mb_per_min) * u128::from(rated_s)
+        };
+        let detail = format!(
+            "swap grew {grew} MB in the last {elapsed}s ({:.0} MB/min)",
+            grew as f64 * 60.0 / rated_s as f64
+        );
+        if at_least_rate(SWAP_GROWTH_FAST_MB_PER_MIN) {
             swapping = true;
-            reasons.push(reason(
-                "swap_growth_fast",
-                Severity::Critical,
-                format!("swap grew {grew} MB in the last {elapsed}s"),
-            ));
-        } else if grew >= SWAP_GROWTH_MB {
+            reasons.push(reason("swap_growth_fast", Severity::Critical, detail));
+        } else if at_least_rate(SWAP_GROWTH_MB_PER_MIN) {
             swapping = true;
-            reasons.push(reason(
-                "swap_growth",
-                Severity::Warning,
-                format!("swap grew {grew} MB in the last {elapsed}s"),
-            ));
+            reasons.push(reason("swap_growth", Severity::Warning, detail));
         }
     }
 
@@ -112,7 +134,7 @@ pub fn evaluate(i: PressureInputs) -> Verdict {
     }
 
     let load_ratio = if i.ncpu > 0 {
-        i.load1 / i.ncpu as f64
+        finite_f64(i.load1) / i.ncpu as f64
     } else {
         0.0
     };
@@ -161,7 +183,7 @@ pub fn evaluate(i: PressureInputs) -> Verdict {
                     pid: p.pid,
                     name: p.name.clone(),
                     app: p.app.clone(),
-                    why: format!("highest CPU ({:.0}%)", p.cpu_pct),
+                    why: format!("highest CPU ({:.0}%)", finite_f32(p.cpu_pct)),
                 });
             }
         }
@@ -312,7 +334,73 @@ mod tests {
         i.now = obs(1_000_063, 10_000, 100 + 412);
         let v = evaluate(i);
         assert_eq!(codes(&v), vec!["swap_growth"]);
-        assert_eq!(v.reasons[0].detail, "swap grew 412 MB in the last 63s");
+        assert_eq!(
+            v.reasons[0].detail,
+            "swap grew 412 MB in the last 63s (392 MB/min)"
+        );
+    }
+
+    #[test]
+    fn slow_swap_growth_over_a_long_gap_is_not_pressure() {
+        // The rate change in one case: 2 GB of growth used to be
+        // `swap_growth_fast` however long it took. Spread over the
+        // 15-minute baseline window it is ~137 MB/min — accumulation,
+        // not thrashing — so no swap reason fires.
+        let mut i = base();
+        i.prev = Some(obs(1_000_000, 10_000, 100));
+        i.now = obs(1_000_900, 10_000, 100 + 2048);
+        assert!(evaluate(i).reasons.is_empty());
+
+        // And the old warning delta over ten minutes is ~26 MB/min.
+        let mut i = base();
+        i.prev = Some(obs(1_000_000, 10_000, 100));
+        i.now = obs(1_000_600, 10_000, 100 + 256);
+        assert!(evaluate(i).reasons.is_empty());
+    }
+
+    #[test]
+    fn fast_swap_growth_over_a_short_gap_escalates_by_rate() {
+        // 512 MB in 15s is 2048 MB/min: the old absolute rule called
+        // this a warning, the rate calls it what it is.
+        let mut i = base();
+        i.now = obs(1_000_015, 10_000, 100 + 512);
+        let v = evaluate(i);
+        assert_eq!(codes(&v), vec!["swap_growth_fast"]);
+        assert_eq!(v.state, Severity::Critical);
+        assert_eq!(
+            v.reasons[0].detail,
+            "swap grew 512 MB in the last 15s (2048 MB/min)"
+        );
+    }
+
+    #[test]
+    fn a_large_stable_swap_stock_is_not_pressure() {
+        // Stock is not growth: 20 GB used, unchanged, is a fact about
+        // the machine's history, not a reason.
+        let mut i = base();
+        i.prev = Some(obs(1_000_000, 10_000, 20_480));
+        i.now = obs(1_000_060, 10_000, 20_480);
+        assert!(evaluate(i).reasons.is_empty());
+    }
+
+    #[test]
+    fn tiny_growth_cannot_extrapolate_into_a_rate() {
+        // 100 MB inside one second is nominally 6000 MB/min, but it is
+        // under the absolute floor: allocation jitter, not a trend.
+        let mut i = base();
+        i.now = obs(1_000_001, 10_000, 100 + 100);
+        assert!(evaluate(i).reasons.is_empty());
+    }
+
+    #[test]
+    fn same_second_growth_is_rated_over_one_second() {
+        // Second-precision timestamps: elapsed 0 must neither divide
+        // by zero nor silently skip a real jump.
+        let mut i = base();
+        i.prev = Some(obs(1_000_000, 10_000, 100));
+        i.now = obs(1_000_000, 10_000, 100 + 256);
+        let v = evaluate(i);
+        assert_eq!(codes(&v), vec!["swap_growth_fast"]);
     }
 
     #[test]

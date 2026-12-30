@@ -6,6 +6,43 @@ uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Changed
+
+- **Swap-growth pressure is judged by rate, not absolute growth** —
+  `swap_growth` now requires at least 256 MB of growth at
+  256 MB/min or faster, and `swap_growth_fast` 1024 MB/min or
+  faster (the old absolute thresholds read at a one-minute
+  baseline, so a verdict a minute after the previous question is
+  unchanged). Growth spread over a long gap — 2 GB across the
+  15-minute baseline window, say — no longer reads as thrashing,
+  and a large but stable swap stock was and remains no reason at
+  all. The reason detail now carries the rate:
+  `swap grew 412 MB in the last 63s (392 MB/min)`. Reason codes,
+  severities and the summary sentence are unchanged.
+- **`--interval` is clamped at the top as well as the bottom** —
+  `snapshot`/`pressure` windows clamp to 20–60000 ms and
+  `watch -i` to 1–3600 s, instead of accepting values that block
+  for days. Clamping (not rejecting) matches the existing floor,
+  and `sample_ms` reports the window actually measured.
+
+### Fixed
+
+- **Non-finite readings can no longer serialize as `null`** — JSON
+  has no NaN or infinity, and serde_json silently emitted them as
+  `null`, breaking the never-null schema for any consumer typed
+  against `number`. A NaN/±inf reading now reads as `0` everywhere
+  (the value an absent temperature already used), enforced both
+  when a snapshot is built and in the serializer itself, so no
+  construction path can put a `null` on the wire.
+- **Concurrent `vitals pressure` runs no longer share a history
+  temp file** — the trend baseline was written through one fixed
+  `last.json.tmp`, so simultaneous writers interleaved into the
+  same file and could publish each other's half-written bytes or
+  fail when the other rename took the file away. Each writer now
+  uses a unique sibling temp name (pid, sequence, timestamp,
+  opened `create_new`) and still publishes by atomic rename, so
+  the last writer to finish wins whole.
+
 ## [0.2.1] - 2026-12-30
 
 ### Added

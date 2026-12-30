@@ -24,6 +24,41 @@ pub const DEFAULT_INTERVAL_MS: u32 = 200;
 /// deliberately asking for a tight window still gets one.
 pub const MIN_INTERVAL_MS: u32 = 20;
 
+/// Ceiling on any requested sampling window, clamped the same way as
+/// the floor rather than rejected.
+///
+/// `--interval 4294967295` used to be accepted at face value: a
+/// one-shot verb that blocks for up to 49 days, indistinguishable
+/// from a hang to the agent waiting on it. A minute of IOReport
+/// deltas is already far past the point where a longer window says
+/// anything new (the tray's slowest cadence is 30s, measured over a
+/// 1s window), so 60s bounds the wait without taking a real use away.
+/// The clamped value is what `sample_ms` reports, so the output
+/// still says honestly how long was actually measured.
+pub const MAX_INTERVAL_MS: u32 = 60_000;
+
+/// Floor and ceiling for `watch -i`, in seconds. The floor is the
+/// existing clamp (0 meant a busy loop re-sampling back to back);
+/// the ceiling bounds the same hang as `MAX_INTERVAL_MS` at the
+/// stream's own scale — an hour between lines is already a cron job
+/// wearing a stream's clothes, and `watch`'s window is the whole
+/// interval, so an unbounded value blocks inside `get_metrics`
+/// before the first line ever prints.
+pub const MIN_WATCH_INTERVAL_S: u64 = 1;
+pub const MAX_WATCH_INTERVAL_S: u64 = 3_600;
+
+/// A one-shot sampling window, clamped to the documented range.
+pub fn clamp_interval_ms(interval_ms: u32) -> u32 {
+    interval_ms.clamp(MIN_INTERVAL_MS, MAX_INTERVAL_MS)
+}
+
+/// A `watch` interval in milliseconds, clamped to the documented
+/// range. Clamping in seconds first keeps the multiplication from
+/// ever overflowing, whatever `u64` the flag carried.
+pub fn clamp_watch_interval_ms(interval_s: u64) -> u32 {
+    (interval_s.clamp(MIN_WATCH_INTERVAL_S, MAX_WATCH_INTERVAL_S) * 1_000) as u32
+}
+
 #[derive(Parser, Debug)]
 #[command(name = "vitals", version, about = "Apple Silicon system monitor")]
 pub struct Cli {
@@ -41,7 +76,7 @@ pub struct Cli {
 pub enum Command {
     /// One SoC sample: CPU, GPU, memory, power, temperature.
     Snapshot {
-        /// Sampling window in milliseconds.
+        /// Sampling window in milliseconds (clamped to 20-60000).
         #[arg(long, default_value_t = DEFAULT_INTERVAL_MS)]
         interval: u32,
         /// Accepted for compatibility; JSON is already the default.
@@ -67,7 +102,7 @@ pub enum Command {
     },
     /// A semantic health verdict: state, reasons, likely suspects, one sentence.
     Pressure {
-        /// Sampling window in milliseconds.
+        /// Sampling window in milliseconds (clamped to 20-60000).
         #[arg(long, default_value_t = DEFAULT_INTERVAL_MS)]
         interval: u32,
         /// Accepted for compatibility; JSON is already the default.
@@ -82,7 +117,7 @@ pub enum Command {
     },
     /// Stream snapshots as newline-delimited JSON until interrupted.
     Watch {
-        /// Seconds between samples; also the sampling window.
+        /// Seconds between samples; also the sampling window (clamped to 1-3600).
         #[arg(short = 'i', long = "interval", default_value_t = 2)]
         interval_s: u64,
         /// Stop after this many samples. 0 means run forever.
@@ -156,7 +191,7 @@ pub enum LoginItemAction {
 
 /// Collect a snapshot with every field populated.
 pub fn collect_snapshot(interval_ms: u32) -> Result<Snapshot, String> {
-    let sample = sample_once(interval_ms.max(MIN_INTERVAL_MS))?;
+    let sample = sample_once(clamp_interval_ms(interval_ms))?;
     Ok(build_snapshot(SnapshotInputs {
         metrics: &sample.metrics,
         host: sample.host.clone(),
@@ -272,9 +307,9 @@ pub fn collect_pressure(interval_ms: u32) -> Result<Verdict, String> {
 /// question can be answered with a delta. A face that asks continuously —
 /// the dashboard polls `/api/pressure` every 5 seconds — would reset it on
 /// every poll, leaving every reader a 5-second-old baseline. The swap rules
-/// need +256 MB (and +1024 MB for the fast one) BETWEEN observations, so a
-/// single open browser tab would silently disable swap-trend detection for
-/// everyone, the terminal included.
+/// need at least +256 MB of growth at 256 MB/min (1024 MB/min for the fast
+/// tier) BETWEEN observations, so a single open browser tab would silently
+/// disable swap-trend detection for everyone, the terminal included.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Baseline {
     Store,
@@ -384,7 +419,8 @@ use vitals_core::sample::SamplerSession;
 /// Stream snapshots as NDJSON until `count` lines have been emitted (or
 /// forever, when `count` is 0). One `SamplerSession` is kept alive for the
 /// whole run, so `Sampler::new` is paid once rather than per line.
-/// `interval_s` of 0 is clamped to 1 second rather than rejected.
+/// `interval_s` is clamped to 1..=3600 seconds rather than rejected,
+/// matching the one-shot verbs' floor-and-ceiling treatment.
 ///
 /// The window passed to `next` is the *full* inter-line interval, unlike
 /// core's background worker, which measures over a short window and sleeps
@@ -402,7 +438,7 @@ use vitals_core::sample::SamplerSession;
 /// subtracting a window it never spent makes every period a window short.
 /// Core does time it, and its cadence is correct.
 pub fn run_watch(interval_s: u64, count: u64) -> Result<(), String> {
-    let interval_ms = interval_s.max(1).saturating_mul(1000).min(u32::MAX as u64) as u32;
+    let interval_ms = clamp_watch_interval_ms(interval_s);
     let mut session = SamplerSession::new()?;
     let mut emitted = 0u64;
     let stdout = std::io::stdout();
@@ -447,6 +483,34 @@ pub fn run_watch(interval_s: u64, count: u64) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn interval_ms_is_clamped_at_both_ends() {
+        assert_eq!(clamp_interval_ms(0), MIN_INTERVAL_MS);
+        assert_eq!(clamp_interval_ms(MIN_INTERVAL_MS - 1), MIN_INTERVAL_MS);
+        assert_eq!(clamp_interval_ms(DEFAULT_INTERVAL_MS), DEFAULT_INTERVAL_MS);
+        assert_eq!(clamp_interval_ms(MAX_INTERVAL_MS), MAX_INTERVAL_MS);
+        assert_eq!(clamp_interval_ms(MAX_INTERVAL_MS + 1), MAX_INTERVAL_MS);
+        assert_eq!(clamp_interval_ms(u32::MAX), MAX_INTERVAL_MS);
+    }
+
+    #[test]
+    fn watch_interval_is_clamped_at_both_ends() {
+        assert_eq!(clamp_watch_interval_ms(0), 1_000);
+        assert_eq!(clamp_watch_interval_ms(2), 2_000);
+        assert_eq!(
+            clamp_watch_interval_ms(MAX_WATCH_INTERVAL_S),
+            (MAX_WATCH_INTERVAL_S * 1_000) as u32
+        );
+        assert_eq!(
+            clamp_watch_interval_ms(MAX_WATCH_INTERVAL_S + 1),
+            (MAX_WATCH_INTERVAL_S * 1_000) as u32
+        );
+        assert_eq!(
+            clamp_watch_interval_ms(u64::MAX),
+            (MAX_WATCH_INTERVAL_S * 1_000) as u32
+        );
+    }
 
     #[test]
     fn login_item_is_a_hidden_verb_with_three_actions() {
