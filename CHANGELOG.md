@@ -6,6 +6,17 @@ uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Security
+
+- **The updater now requires the update to be Vitals, not just
+  same-team** — the designated requirement a staged bundle must
+  satisfy gains an `identifier "com.billsun.vitals"` clause alongside
+  the Developer ID chain and Team ID checks. Before, any other app
+  signed by the same team would have passed and replaced Vitals; the
+  identifier is part of the signed code directory, so it cannot be
+  edited after signing. Ad-hoc copies still skip the signature check,
+  as before.
+
 ### Changed
 
 - **Building from source now needs Rust 1.95** — the workspace
