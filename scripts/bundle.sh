@@ -17,9 +17,9 @@ rm -rf "$app"
 mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
 cp "$root/resources/Info.plist" "$app/Contents/Info.plist"
 cp "$root/target/release/vitals" "$app/Contents/MacOS/vitals"
-if [ -f "$root/resources/AppIcon.icns" ]; then
-  cp "$root/resources/AppIcon.icns" "$app/Contents/Resources/"
-fi
+# Unconditional: Info.plist names AppIcon, so a bundle without it is a
+# broken build, not a variant — fail here rather than ship the generic icon.
+cp "$root/resources/AppIcon.icns" "$app/Contents/Resources/"
 
 if [ "$identity" = "-" ]; then
   codesign --force --deep --sign - "$app"

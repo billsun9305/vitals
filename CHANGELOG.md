@@ -6,6 +6,13 @@ uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Added
+
+- **App icon** — `Vitals.app` now carries its own icon (a chip with an
+  ECG trace across it) instead of the generic macOS placeholder, so it is
+  recognisable in Finder, Launchpad and the Dock tile the dashboard
+  window opens. The menu bar item is unchanged.
+
 ### Security
 
 - **The updater now requires the update to be Vitals, not just

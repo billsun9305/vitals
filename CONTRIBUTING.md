@@ -78,8 +78,8 @@ empty state, the error state — `cargo run --release --example render_panel
 | `dashboard/` | The Vite + React page the server embeds. |
 | `docs/agents.md` | The JSON contract as an agent reads it. Update it whenever output changes. |
 | `docs/budget.md` | Every performance number this project has promised, with how it was measured. |
-| `resources/` | `Info.plist` for the bundle. |
-| `scripts/` | `bundle.sh` (what `make bundle` runs); `release.sh` and `changelog-section.sh` (cutting a release, see README); `release-secrets.sh` (the maintainer's one-time setup of the signing secrets). |
+| `resources/` | `Info.plist` for the bundle, plus `AppIcon.icns` and the `icon.png` master it is generated from. |
+| `scripts/` | `bundle.sh` (what `make bundle` runs); `release.sh` and `changelog-section.sh` (cutting a release, see README); `release-secrets.sh` (the maintainer's one-time setup of the signing secrets); `make-icon.py` (regenerates the app icon from the source art). |
 
 ## Signing, updates and the hidden verbs
 
