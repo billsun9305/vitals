@@ -431,38 +431,63 @@ readings above, taken from Activity Monitor rather than the shell.
 | Mode | Measured |
 |---|---|
 | Icon | **~0.31%** — 0.54s of CPU over a 176s window, dashboard closed, tray idle |
-| Text | ~0.57% — 1.00s over 175s, **not a clean reading** (see below) |
+| Text | ~0.57% — 1.00s over 175s, **not a clean reading** (see below; superseded by the 2026-12-30 re-measurement) |
 
 Read the Icon figure against the 0.1.0-era baseline of ~0.19%
 (the Task 17 and final-figures readings above): 0.31% sits above that
 baseline and just above the 0.3% ceiling the earlier sections pass
 against. That gap should not be laid on the icon modes without more
-evidence. The leading suspect is the macmon 0.13 upgrade that shipped
+evidence. The leading suspect was the macmon 0.13 upgrade that shipped
 in the same release — it reads more counters than the version behind
 the 0.19% baseline (total power now includes memory, per the 0.2.0
-changelog) — but that is a hypothesis, not a finding: nothing yet
-separates macmon's share from the display modes', machine load that
-evening, or plain run-to-run noise. It is noted here as **to
-investigate**, not as an established cause.
+changelog) — but that was a hypothesis, not a finding: nothing then
+separated macmon's share from the display modes', machine load that
+evening, or plain run-to-run noise. The clean Text re-measurement
+below weakens that hypothesis considerably.
 
-The Text figure cannot settle the comparison either. During that
-window the user was switching display modes and installing, and two
-copies of Vitals were running at once, so the 0.57% is inflated by
-activity that is not steady-state Text idle. It is recorded for
-completeness, marked **conditions not clean, to be re-measured**, and
-it supports no conclusion that Icon is cheaper than Text — on this
-evidence, that comparison is simply not made yet.
+The Text figure from that evening cannot settle the comparison
+either. During that window the user was switching display modes and
+installing, and two copies of Vitals were running at once, so the
+0.57% is inflated by activity that is not steady-state Text idle. It
+is kept here for the record and superseded by the clean reading
+below; it supports no conclusion that Icon is cheaper than Text.
 
-**Still pending.** A clean re-measurement on the M1 Pro above, release
-build, menu and dashboard closed, one copy of Vitals running and
-nothing being switched or installed mid-window: cumulative CPU time
-for the tray pid (`ps -o time= -p <pid>`, or Activity Monitor as
-above) over a fixed window in each of the three modes on a quiet
-machine, then `vmmap --summary` footprint in Icon mode after forcing
-a warning state (so a second cached variant exists). That run is what
-would separate the modes from each other and test whether the 0.31%
-Icon reading — and the macmon 0.13 hypothesis for the rise over the
-0.19% baseline — holds up. The visual side — glyph size and tint on
-light and dark menu bars, the badge dot's placement, the rectangle
+### Re-measured clean, 2026-12-30
+
+Text mode, re-measured on the same M1 Pro on 2026-12-30,
+15:35–17:03 PST, running the installed 0.2.x build: one copy of
+Vitals, dashboard closed, menu closed, nothing switched or installed
+mid-window, and the window includes a stretch with the Mac locked —
+as close to pure idle as this machine gets. Same Activity Monitor
+cumulative-CPU-time method: **1:22.66 → 1:33.17, i.e. 10.51s of CPU
+over 5,263s ≈ 0.20%**, inside the 0.3% budget.
+
+Two cautions on comparing this with the Icon reading above. The
+windows differ by a factor of thirty (5,263s against 176s), and the
+short window is far more exposed to a single burst — one update
+check, one load spike — landing inside it; the long window also
+includes locked, display-off time the short one does not. So this
+pair of numbers does **not** establish that Text is cheaper than
+Icon, or the reverse. What it does establish is that steady-state
+idle on the current build, macmon 0.13 included, sits at ~0.20% over
+a long window — essentially the 0.1.0-era ~0.19% baseline. The
+macmon-counters hypothesis for a rise over that baseline therefore
+looks much weaker than it did on 2026-12-29: if the extra counters
+cost anything at idle, it is below what this measurement can see,
+and the 0.31% Icon figure is more plausibly short-window noise or
+that evening's machine load. That remains an inference, not a
+separation of causes; a long-window Icon reading would settle it.
+
+**Still pending.** A clean long-window re-measurement of Icon and
+Icon + CPU on the M1 Pro above, release build, menu and dashboard
+closed, one copy of Vitals running and nothing being switched or
+installed mid-window: cumulative CPU time for the tray pid
+(`ps -o time= -p <pid>`, or Activity Monitor as above) over a fixed
+window in each mode on a quiet machine, then `vmmap --summary`
+footprint in Icon mode after forcing a warning state (so a second
+cached variant exists). That run is what would separate the modes
+from each other and confirm whether the 0.31% Icon reading was
+short-window noise. The visual side — glyph size and tint on light
+and dark menu bars, the badge dot's placement, the rectangle
 variants reading as warning/critical at menu bar size — likewise
 needs eyes on a real menu bar, which CI cannot provide.
